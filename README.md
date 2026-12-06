@@ -4,6 +4,8 @@
 
 Our team built a digital twin of an operating room at Research Campus STIMULATE in Magdeburg. The prototype combined a Gaussian splat for a navigable view, segmented 3D geometry for inspecting equipment, and a simulated cart for exploring routes through the room. [Hackathon overview](https://www.ga.ovgu.de/grs/en/News/Events%2Bin%2BMagdeburg/Hackathon%2B_%2BMedTech%2Band%2BMore-p-6347.html)
 
+[Open the interactive project showcase](https://mazenmoussa4.github.io/digital-or-hackathon/)
+
 ## My contribution
 
 I worked on refining the operating-table label on the point cloud and mesh. The baseline grouped the table with nearby equipment. I used annotated images and their camera poses to project candidate 3D points into multiple views. A depth check estimated whether each point was visible from that camera. Reassigning a point to unknown required agreement from more than one view. I compared the result with the original labels and inspected where the proposed changes appeared.

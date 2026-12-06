@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f8f7">
+  <meta name="description" content="The Digital OR, Team Miras’s first-place operating-room digital twin, and Mazen Moussa’s work on multi-view 3D segmentation.">
+  <title>The Digital OR | Mazen Moussa</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body>
+  <header class="site-header frame">
+    <a class="brand" href="https://github.com/MazenMoussa4">Mazen Moussa</a>
+    <a class="source" href="https://github.com/MazenMoussa4/digital-or-hackathon">GitHub repository</a>
+  </header>
+
+  <main class="frame">
+    <section class="hero" aria-labelledby="project-title">
+      <div class="intro">
+        <p class="eyebrow">Miras <span></span> MedTech &amp; More 2026</p>
+        <h1 id="project-title">The Digital<br class="desktop-break"> OR</h1>
+        <p class="intro-text">An operating-room digital twin for inspecting equipment and exploring robot routes.</p>
+        <div class="award">
+          <span class="award-mark" aria-hidden="true">✦</span>
+          <div><strong>First place overall</strong><small>Research Campus STIMULATE · Magdeburg</small></div>
+        </div>
+      </div>
+
+      <section id="demo" class="demo" aria-labelledby="demo-title">
+        <div class="demo-heading">
+          <div>
+            <p class="demo-kicker">Synthetic 3D demo</p>
+            <h2 id="demo-title">Where does the table end?</h2>
+          </div>
+        </div>
+        <canvas id="scene" width="880" height="500" role="img" aria-label="Synthetic point cloud of an operating table and a nearby stand.">
+          A table and a nearby stand start with the same label. The demo shows how checking camera visibility helps separate them.
+        </canvas>
+        <div class="demo-controls">
+          <div class="modes" role="group" aria-label="Segmentation method">
+            <button type="button" data-mode="initial" aria-pressed="true">Original labels</button>
+            <button type="button" data-mode="masks" aria-pressed="false">Mask voting</button>
+            <button type="button" data-mode="visibility" aria-pressed="false">With depth check</button>
+          </div>
+          <p id="demo-caption" aria-live="polite">The initial label includes the tabletop, its legs, and the nearby stand.</p>
+        </div>
+        <noscript><p class="fallback">The <a href="https://github.com/MazenMoussa4/digital-or-hackathon#run-the-synthetic-demo">repository</a> has the demo results and a Python version.</p></noscript>
+      </section>
+    </section>
+
+    <section class="details" aria-label="Project details">
+      <article>
+        <h2>What we built</h2>
+        <p>Team Miras turned room imagery into a navigable 3D scene. The prototype combined Gaussian splatting for appearance, labeled geometry for inspecting equipment, and a simulated cart for exploring routes through the room.</p>
+        <a href="https://www.ga.ovgu.de/grs/en/News/Events%2Bin%2BMagdeburg/Hackathon%2B_%2BMedTech%2Band%2BMore-p-6347.html">About the hackathon</a>
+      </article>
+      <article>
+        <h2>My contribution</h2>
+        <p>I worked on refining the operating-table label on the point cloud and mesh. I projected candidate 3D points into registered images, estimated which points each camera could see, and used agreement across views to flag mislabeled geometry.</p>
+      </article>
+      <article>
+        <h2>Why visibility matters</h2>
+        <p>A table point can land inside the stand’s image mask when the stand blocks the camera’s view. In the demo, mask voting removes seven true table points. Checking depth keeps those points while removing the stand.</p>
+        <a href="https://github.com/MazenMoussa4/digital-or-hackathon/blob/main/demo.py">View the Python demo</a>
+      </article>
+    </section>
+  </main>
+
+  <footer class="site-footer frame">
+    <span>The Digital OR was a Team Miras project.</span>
+    <a href="https://github.com/MazenMoussa4">Mazen Moussa on GitHub</a>
+  </footer>
+</body>
+</html>
