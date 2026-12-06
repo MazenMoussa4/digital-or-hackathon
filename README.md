@@ -1,6 +1,6 @@
 # The Digital OR
 
-**First place overall · Team Miras · MedTech & More Hackathon 2026**
+**First place overall · Team Miras · MedTech Hackathon 2026**
 
 Our team built a digital twin of an operating room at Research Campus STIMULATE in Magdeburg. The prototype combined a Gaussian splat for a navigable view, segmented 3D geometry for inspecting equipment, and a simulated cart for exploring routes through the room. [Hackathon overview](https://www.ga.ovgu.de/grs/en/News/Events%2Bin%2BMagdeburg/Hackathon%2B_%2BMedTech%2Band%2BMore-p-6347.html)
 
