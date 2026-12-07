@@ -12,6 +12,31 @@ I worked on refining the operating-table label on the point cloud and mesh. The 
 
 The same equipment can look very different from opposite sides, and a point hidden behind an object can project inside its image mask. That made visibility an important part of deciding which observations to trust.
 
+## Run the full refinement pipeline
+
+[refine_table.py](refine_table.py) is a standalone adaptation of the table-refinement script. It projects a point cloud and mesh vertices through calibrated pinhole cameras, checks visibility against the scene cloud, and updates the chosen instance label from multi-view evidence. The example generator supplies a scene and camera annotations so the complete pipeline can run without the hackathon data.
+
+```sh
+python -m pip install numpy pillow
+python make_refinement_example.py synthetic_input
+python refine_table.py synthetic_input synthetic_result --cell-size 1 --depth-tolerance 0.05
+```
+
+The result folder contains an updated cloud, mesh-vertex labels and review overlays where red marks an exclusion region. The label `-1` means unknown. Keep pairing the new mesh label array with the original mesh because vertex order defines the mapping. The tool requires a new output directory.
+
+To run it on your own scene, provide the following files in the input folder. Geometry and camera poses should use the same coordinate system.
+
+| Input | Format |
+| --- | --- |
+| `cloud.ply` | Binary little-endian PLY with vertex positions `x`, `y` and `z` and a signed integer `instance_id`. |
+| `mesh.ply` | Binary little-endian PLY with mesh vertices. The refinement uses their positions. |
+| `surface.ply` | Binary little-endian PLY containing the complete scene samples used to estimate visibility. |
+| `mesh_labels.npz` | One signed integer `instance_id` per mesh vertex, in vertex order. |
+| `views.json` | A `views` list with image dimensions `width` and `height`, intrinsics `fx`, `fy`, `cx` and `cy`, and a 4 × 4 OpenCV camera-to-world matrix `c2w`. Each view specifies a relative `mask` PNG path and optionally an `image` path for a review overlay. |
+| Exclusion masks | A grayscale PNG matching each camera’s dimensions. Nonzero pixels mark observations outside the target object. Black leaves the label undecided. |
+
+`--target-id` chooses the label to refine and defaults to `16`. The depth check uses `--cell-size` in pixels and `--depth-tolerance` in scene units. The label changes only when at least `--min-views` cameras agree, with a default of two.
+
 ## Run the synthetic demo
 
 This standalone Python demo illustrates the same visibility problem on generated geometry. It compares the initial table label, mask voting, and mask voting with a depth check. The scene generator supplies known labels so the script can report precision and recall directly.
