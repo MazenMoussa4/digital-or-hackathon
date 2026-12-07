@@ -1,0 +1,715 @@
+diff --git a/common_utils/camera_utils.py b/common_utils/camera_utils.py
+index 8050606..74e5637 100644
+--- a/common_utils/camera_utils.py
++++ b/common_utils/camera_utils.py
+@@ -38,9 +38,8 @@ def loadCam(args, params, id, cam_info, resolution_scale):
+         scale = float(global_down) * float(resolution_scale)
+         resolution = (int(orig_w / scale), int(orig_h / scale))
+ 
+-    sys.stdout.write('\r')
+-    sys.stdout.write("load camera {}".format(id))
+-    sys.stdout.flush()
++    if id % 200 == 0:
++        print("load camera {}".format(id), flush=True)
+ 
+     return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 
+                   FoVx=cam_info.FovX, FoVy=cam_info.FovY,
+@@ -51,11 +50,11 @@ def loadCam(args, params, id, cam_info, resolution_scale):
+ 
+ 
+ def cameraList_from_camInfos(cam_infos, resolution_scale, args, params):
+-    camera_list = []
+-
+-    for id, c in enumerate(cam_infos):
+-        camera_list.append(loadCam(args, params, id, c, resolution_scale))
+-
++    # [local patch] cameras are loaded by a thread pool (image decoding, resizing and .npy reads release the GIL)
++    import os
++    from concurrent.futures import ThreadPoolExecutor
++    with ThreadPoolExecutor(int(os.environ.get("PGS_LOAD_THREADS", "8"))) as ex:
++        camera_list = list(ex.map(lambda ic: loadCam(args, params, ic[0], ic[1], resolution_scale), enumerate(cam_infos)))
+     return camera_list
+ 
+ 
+diff --git a/geomprior/dataloader.py b/geomprior/dataloader.py
+index cb1cc39..8ae3164 100644
+--- a/geomprior/dataloader.py
++++ b/geomprior/dataloader.py
+@@ -8,43 +8,38 @@ def clamp(x, min_v, max_v):
+ 
+ 
+ def SaveDepthInfo(prep, all_depthinfo, geomprior_path):
++    """[local patch] called once per group (upstream kept the full-resolution maps of ALL images in memory, ~45 MB each,
++    before writing anything). Maps are written at half resolution (every 2nd pixel of the full-resolution result;
++    the source DUSt3R maps are 512 px wide), depth float32, normal float16, raw confidence float16. The loaders
++    resize them back to the camera resolution (nearest). Upstream divides the confidences by the maximum over all
++    images; here that maximum is kept in conf_max.json and applied when the threshold is evaluated (scene/cameras.py)."""
+     save_conffolder = os.path.join(geomprior_path, "resized_confs")
+     save_depthfolder = os.path.join(geomprior_path, "aligned_depth")
+     save_weights = os.path.join(geomprior_path, "depth_weights.json")
+     save_normalfolder = os.path.join(geomprior_path, "prior_normal")
++    save_confmax = os.path.join(geomprior_path, "conf_max.json")
+     os.makedirs(save_depthfolder, exist_ok=True)
+     os.makedirs(save_normalfolder, exist_ok=True)
+     os.makedirs(save_conffolder, exist_ok=True)
+ 
+-    if not os.path.exists(save_weights):
+-        with open(save_weights, 'w') as f:
+-            json.dump({}, f)
+-    with open(save_weights, 'r') as f:
+-        weights = json.load(f)
+-
+-    loss_weights = []
+-    max_confs = []
+-
+-    for idx in range(len(all_depthinfo)):
+-        depthinfo = all_depthinfo[idx]
+-        max_confs.append(depthinfo.depth_conf.max())
+-        loss_weights.append(clamp(depthinfo.depth_weight, prep.weights_min_thresh, prep.weights_max_thresh))
++    weights = json.load(open(save_weights)) if os.path.exists(save_weights) else {}
++    conf_max = json.load(open(save_confmax))["conf_max"] if os.path.exists(save_confmax) else 0.0
+ 
+-    max_conf = max(max_confs)
+-    norm_weights = 1 - (np.array(loss_weights) - prep.weights_min_thresh) / (prep.weights_max_thresh - prep.weights_min_thresh)
+-
+-    for idx in range(len(all_depthinfo)):
+-        depthinfo = all_depthinfo[idx]
++    for depthinfo in all_depthinfo:
+         cam_info = depthinfo.cam_info
+-        np.save(os.path.join(save_depthfolder, cam_info.image_name[0] + ".npy"), depthinfo.depth_aligned) 
+-        np.save(os.path.join(save_normalfolder, cam_info.image_name[0] + ".npy"), depthinfo.prior_normal) 
+-        depth_conf = depthinfo.depth_conf / max_conf
+-        np.save(os.path.join(save_conffolder, cam_info.image_name[0] + ".npy"), depth_conf)  
++        name = cam_info.image_name[0]
++        np.save(os.path.join(save_depthfolder, name + ".npy"), np.ascontiguousarray(depthinfo.depth_aligned[::2, ::2]).astype(np.float32))
++        np.save(os.path.join(save_normalfolder, name + ".npy"), np.ascontiguousarray(depthinfo.prior_normal[::2, ::2]).astype(np.float16))
++        conf = np.asarray(depthinfo.depth_conf, dtype=np.float32)
++        conf_max = max(conf_max, float(conf.max()))
++        np.save(os.path.join(save_conffolder, name + ".npy"), np.ascontiguousarray(conf[::2, ::2]).astype(np.float16))
++        w = clamp(depthinfo.depth_weight, prep.weights_min_thresh, prep.weights_max_thresh)
++        weights[name] = float(1 - (w - prep.weights_min_thresh) / (prep.weights_max_thresh - prep.weights_min_thresh))
+ 
+-        norm_weight = norm_weights[idx]
+-        weights[cam_info.image_name[0]] = norm_weight
+-        with open(save_weights, 'w') as f:
+-            json.dump(weights, f, indent=4)
++    with open(save_weights, 'w') as f:
++        json.dump(weights, f, indent=1)
++    with open(save_confmax, 'w') as f:
++        json.dump({"conf_max": conf_max}, f)
+ 
+ 
+ def GroupAlign(prep, cam_infos, points3d, geomprior_path, vis): 
+@@ -85,15 +80,17 @@ def GroupAlign(prep, cam_infos, points3d, geomprior_path, vis):
+             vis_path = geomprior_path
+         else:
+             vis_path = None
++        if group in params and all(os.path.exists(os.path.join(geomprior_path, "resized_confs", c.image_name[0] + ".npy")) for c in group_cam_infos):
++            print(f"{group}: already aligned, skipped")   # [local patch] resumable
++            continue
+         depthinfo_list, depth_params = LoadGroupDepth(group_cam_infos, groupdepth_folder, groupconf_folder, points3d, vis_path, prep)
+-        all_depthinfo.extend(depthinfo_list)
++        SaveDepthInfo(prep, depthinfo_list, geomprior_path)   # [local patch] per group, see SaveDepthInfo
++        del depthinfo_list
+ 
+         params[group] = depth_params
+         with open(param_path, 'w') as f:
+             json.dump(params, f, indent=4)
+ 
+-    SaveDepthInfo(prep, all_depthinfo, geomprior_path)
+-
+ 
+ 
+         
+diff --git a/geomprior/regreader_utils.py b/geomprior/regreader_utils.py
+index db6086b..9580b57 100644
+--- a/geomprior/regreader_utils.py
++++ b/geomprior/regreader_utils.py
+@@ -32,8 +32,7 @@ def AlignGroupDepth(group_cam_infos, depth_list, pcd, conf_list, vis_path, prep,
+         # Select only the points visible in the current view.
+         valid_point3D_ids = cam_info.points3d_ids[cam_info.points3d_ids != -1]
+         # Set-basierter Lookup statt verschachtelter Schleife: O(N) statt O(N*M)
+-        valid_set = set(valid_point3D_ids.tolist())
+-        mask = np.array([pid in valid_set for pid in pcd[:, 0]])
++        mask = np.isin(pcd[:, 0], valid_point3D_ids)   # [local patch] vectorised (the Python loop took ~0.5 s per image)
+         xyz = pcd[mask, 2:5].tolist()
+         errors = pcd[mask, 1].tolist()
+         errors = torch.from_numpy(np.array(errors)).to(device)
+diff --git a/geomprior/run_dust3r.py b/geomprior/run_dust3r.py
+index 1073a25..b27fc8b 100644
+--- a/geomprior/run_dust3r.py
++++ b/geomprior/run_dust3r.py
+@@ -23,6 +23,7 @@ from submodules.dust3r.dust3r.cloud_opt import global_aligner, GlobalAlignerMode
+ 
+ torch.backends.cuda.matmul.allow_tf32 = True  # for gpu >= Ampere and pytorch >= 1.12
+ batch_size = 1
++_MODEL_CACHE = None   # [local patch]
+ 
+ def _convert_scene_output_to_glb(outdir, imgs, pts3d, mask, focals, cams2world, cam_size=0.05,
+                                  cam_color=None, as_pointcloud=False,
+@@ -93,6 +94,39 @@ def get_3D_model_from_scene(outdir, silent, scene, min_conf_thr=3, as_pointcloud
+                                         transparent_cams=transparent_cams, cam_size=cam_size, silent=silent)
+ 
+ 
++def _inference_by_shape(pairs, model, device, bs, verbose):
++    """[local patch] upstream inference() falls back to batch size 1 as soon as the pairs have different image shapes
++    (portrait and landscape cameras in one group). Here pairs are batched per (shape1, shape2) and the per-pair results
++    are put back into the original pair order, so the output is identical to the batch-size-1 run, only faster."""
++    from submodules.dust3r.dust3r.inference import check_if_same_size, loss_of_one_batch
++    from submodules.dust3r.dust3r.utils.device import to_cpu, collate_with_cat
++    if bs <= 1 or check_if_same_size(pairs):
++        return inference(pairs, model, device, batch_size=max(bs, 1), verbose=verbose)
++    key = lambda i: (tuple(pairs[i][0]['img'].shape[-2:]), tuple(pairs[i][1]['img'].shape[-2:]))
++    order = sorted(range(len(pairs)), key=key)
++    batches, cur = [], []
++    for i in order:
++        if cur and (len(cur) == bs or key(cur[-1]) != key(i)):
++            batches.append(cur); cur = []
++        cur.append(i)
++    if cur: batches.append(cur)
++    if verbose:
++        print(f'>> Inference with model on {len(pairs)} image pairs in {len(batches)} shape-uniform batches (<= {bs})')
++    with torch.no_grad():
++        result = [to_cpu(loss_of_one_batch(collate_with_cat([pairs[i] for i in b]), model, None, device)) for b in batches]
++    result = collate_with_cat(result, lists=True)          # per-pair lists, in `order`
++    inv = [0] * len(order)
++    for pos, i in enumerate(order):
++        inv[i] = pos
++    def reorder(x):
++        if isinstance(x, dict):
++            return {k: reorder(v) for k, v in x.items()}
++        if isinstance(x, list) and len(x) == len(order):
++            return [x[inv[i]] for i in range(len(order))]
++        return x
++    return reorder(result)
++
++
+ def get_reconstructed_scene(output_folder, vis, outdir, model, device, silent, image_size, filelist, schedule, niter, min_conf_thr,
+                             as_pointcloud, mask_sky, clean_depth, transparent_cams, cam_size,
+                             scenegraph_type, winsize, refid):
+@@ -110,12 +144,14 @@ def get_reconstructed_scene(output_folder, vis, outdir, model, device, silent, i
+         scenegraph_type = scenegraph_type + "-" + str(refid)
+ 
+     pairs = make_pairs(imgs, scene_graph=scenegraph_type, prefilter=None, symmetrize=True)
+-    output = inference(pairs, model, device, batch_size=batch_size, verbose=not silent)
++    output = _inference_by_shape(pairs, model, device, int(os.environ.get("DUST3R_BS", "16")), not silent)
+ 
+     mode = GlobalAlignerMode.PointCloudOptimizer if len(imgs) > 2 else GlobalAlignerMode.PairViewer
+     scene = global_aligner(output, device=device, mode=mode, verbose=not silent)
+     lr = 0.01
+-    niter = 300
++    # [local patch] DUST3R_NITER (default 100; upstream 300): on an A40 the 300 global-alignment iterations took 100 of the
++    # 160 s per 25-image group (88 groups); the aligned depth is re-fitted to the COLMAP points per group afterwards anyway
++    niter = int(os.environ.get("DUST3R_NITER", "100"))
+ 
+     if mode == GlobalAlignerMode.PointCloudOptimizer:
+         loss = scene.compute_global_alignment(init='mst', niter=niter, schedule=schedule, lr=lr)
+@@ -189,7 +225,11 @@ def DUSt3R(input_folder, output_folder, weights_path, image_list=None, vis=False
+     os.makedirs(tmp_path, exist_ok=True)
+     tempfile.tempdir = tmp_path
+ 
+-    model = AsymmetricCroCo3DStereo.from_pretrained(weights_path).to(device)
++    # [local patch] load the 2.3 GB checkpoint once per process, not once per image group
++    global _MODEL_CACHE
++    if _MODEL_CACHE is None or _MODEL_CACHE[0] != weights_path:
++        _MODEL_CACHE = (weights_path, AsymmetricCroCo3DStereo.from_pretrained(weights_path).to(device).eval())
++    model = _MODEL_CACHE[1]
+ 
+     with tempfile.TemporaryDirectory(suffix='dust3r_gradio_demo') as tmpdirname:
+         if not silent:
+diff --git a/planar/training_report.py b/planar/training_report.py
+index 188f095..674be6c 100644
+--- a/planar/training_report.py
++++ b/planar/training_report.py
+@@ -4,7 +4,9 @@ import torch
+ import uuid
+ from argparse import Namespace
+ from scene import Scene
+-from common_utils.loss_utils import psnr
++from common_utils.loss_utils import psnr, ssim
++import json, time
++_LPIPS = None   # [local patch] cached LPIPS(vgg) criterion
+ from planar.visualize import visualDepth, visualNorm, visualMask, visualSegmask
+ 
+ try:
+@@ -40,6 +42,7 @@ def prepare_output_and_logger(args):
+ 
+ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_deploss, prior_normloss, co_planar,
+                     l1_loss, elapsed, test_iters, scene : Scene, renderFunc, renderArgs, vis_planar = False):
++    val = None   # [local patch] metrics of the test split, returned to the training loop
+     if tb_writer:
+         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
+         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
+@@ -63,6 +66,8 @@ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_
+             if config['cameras'] and len(config['cameras']) > 0:
+                 l1_test = 0.0
+                 psnr_test = 0.0
++                ssim_test = 0.0
++                lpips_test = 0.0
+                 for idx, viewpoint in enumerate(config['cameras']):
+                     out = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+                     image = out["render"].clamp(0.0, 1.0)
+@@ -114,12 +119,36 @@ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_
+                                 segmask_pic = visualSegmask(viewpoint.planarmask)
+                                 tb_writer.add_images(config['name'] + "_view_{}/planar_segmask".format(viewpoint.image_name), segmask_pic[None], global_step=iteration)
+                     
++                    # [local patch] masked pixels are excluded (set to 0 in both images); SSIM/LPIPS on the test split
++                    if getattr(viewpoint, "loss_mask", None) is not None:
++                        lm = viewpoint.loss_mask.cuda()
++                        image = image * lm
++                        gt_image = gt_image * lm
+                     l1_test += l1_loss(image, gt_image).mean().double()
+                     psnr_test += psnr(image, gt_image).mean().double()
++                    if config['name'] == 'test':
++                        global _LPIPS
++                        if _LPIPS is None:
++                            from lpipsPyTorch.modules.lpips import LPIPS
++                            _LPIPS = LPIPS('vgg', '0.1').cuda().eval()
++                        ssim_test += ssim(image, gt_image).mean().double()
++                        lpips_test += _LPIPS(image[None], gt_image[None]).mean().double()
+ 
+                 psnr_test /= len(config['cameras'])
+                 l1_test /= len(config['cameras'])
++                ssim_test /= len(config['cameras'])
++                lpips_test /= len(config['cameras'])
+                 print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
++                if config['name'] == 'test':
++                    print("[ITER {}] Evaluating test: SSIM {} LPIPS(vgg) {}".format(iteration, ssim_test, lpips_test))
++                    val = {"psnr": float(psnr_test), "ssim": float(ssim_test), "lpips": float(lpips_test)}
++                with open(os.path.join(scene.model_path, "eval_log.jsonl"), "a") as f:
++                    f.write(json.dumps({"iteration": iteration, "split": config['name'], "n_views": len(config['cameras']),
++                                        "l1": float(l1_test), "psnr": float(psnr_test),
++                                        "ssim": float(ssim_test) if config['name'] == 'test' else None,
++                                        "lpips_vgg": float(lpips_test) if config['name'] == 'test' else None,
++                                        "n_gaussians": int(scene.gaussians.get_xyz.shape[0]),
++                                        "time": time.time()}) + "\n")
+                 if tb_writer:
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+@@ -129,3 +158,4 @@ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_
+             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+ 
+         torch.cuda.empty_cache()
++    return val
+diff --git a/run_geomprior.py b/run_geomprior.py
+index f72d199..837e27b 100644
+--- a/run_geomprior.py
++++ b/run_geomprior.py
+@@ -6,7 +6,9 @@ from geomprior.dataloader import GroupAlign
+ from scene.dataset_readers import readColmapSceneInfo
+ 
+ def get_numeric_part(filename):
+-    return int(''.join(filter(str.isdigit, filename)))
++    # [local patch] natural sort key; upstream int(''.join(digits)) crashes on names without digits
++    import re
++    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', filename)]
+ 
+ # Sampling-based grouping is used to ensure that each image group covers the entire scene.
+ def GroupFiles(data_dir, output_dir, ckpt, group_size, vis):
+@@ -24,6 +26,11 @@ def GroupFiles(data_dir, output_dir, ckpt, group_size, vis):
+     for idx, group in enumerate(groups, 1):
+         group_folder = os.path.join(output_dir, f"_group{idx}")
+         os.makedirs(group_folder, exist_ok=True)
++        # [local patch] resumable: confs are written last, so a group with all confs is complete
++        if all(os.path.exists(os.path.join(group_folder, "confs", os.path.splitext(f)[0] + ".npy")) for f in group):
++            print(f"group {idx}/{num_groups}: already done, skipped")
++            continue
++        print(f"group {idx}/{num_groups}: {len(group)} images", flush=True)
+         DUSt3R(data_dir, group_folder, ckpt, group, vis)  # Set vis=True to save the reconstructed dense point cloud from DUSt3R.
+ 
+     print(f"Finish depth predicting.")
+diff --git a/run_lp3.py b/run_lp3.py
+index 838f381..0867ec8 100644
+--- a/run_lp3.py
++++ b/run_lp3.py
+@@ -64,9 +64,16 @@ def LP3(model, prp, text_prompts, vis, device="cuda"):   # Set vis=True to visua
+         assert False, "Could not recognize scene type!"
+     
+     cam_infos = scene_info.train_cameras
++    # [local patch] --part k/n: process the k-th of n contiguous chunks (several processes share one GPU); images with an
++    # existing mask are skipped, so an interrupted run can be resumed
++    k, n = (int(x) for x in os.environ.get("LP3_PART", "0/1").split("/"))
++    cam_infos = cam_infos[k * len(cam_infos) // n:(k + 1) * len(cam_infos) // n]
++    mask_folder = os.path.join(output_folder, "mask")
++    cam_infos = [c for c in cam_infos if not os.path.exists(os.path.join(mask_folder, c.image_name[0] + ".npy"))]
++    print(f"LP3 part {k}/{n}: {len(cam_infos)} images to process", flush=True)
+     add_previous = False
+     
+-    for cam in tqdm(cam_infos, desc="Processing cameras"):
++    for cam in tqdm(cam_infos, desc="Processing cameras", mininterval=30):
+         file_path = os.path.join(cam.path, "images", cam.image_name[0] + cam.image_name[1])
+         image_name = cam.image_name[0]
+         geom_folder = os.path.join(cam.path, "geomprior")
+@@ -104,39 +111,46 @@ def LP3(model, prp, text_prompts, vis, device="cuda"):   # Set vis=True to visua
+         else:
+             camdebug_folder = None
+ 
+-        detection.load_image(file_path)
+-        boxes_filt, pred_phrases = detection.get_detection_output(text_prompts, with_logits=False)
+-
+-        # The box is represented by its top-left and bottom-right vertices.
+-        for i in range(boxes_filt.size(0)):
+-            boxes_filt[i] = boxes_filt[i] * torch.Tensor([W, H, W, H])
+-            boxes_filt[i][:2] -= boxes_filt[i][2:] / 2
+-            boxes_filt[i][2:] += boxes_filt[i][:2]
+-
+-        if add_previous:
+-            boxes_filt, pred_phrases = AddPreviosBox(pred_phrases, boxes_filt, cam, previous_cam, camdebug_folder)
+-        boxes_filt, pred_phrases = BoxSmaller(boxes_filt, pred_phrases)
+-
+-        # Segmentation from boxes
+-        segmentation.load_image(file_path)
+-        #masks = segmentation.get_segmentation_mask(boxes_filt)
+-        masks = segmentation.get_segmentation_mask(boxes_filt)
+-        # SAM erzeugt Masken in der Aufloesung der Bilddatei auf der Festplatte.
+-        # Diese kann von der Kamera-Modell-Groesse abweichen (nach Undistortion).
+-        if masks.shape[-2:] != (H, W):
+-            masks = torch.nn.functional.interpolate(
+-                masks.float(), size=(H, W), mode='nearest')
+-        distance_mask = MaskDistance(depth, normal, inv_K, prp.dis_thresh)
+-        if prp.visdebug:
+-            visualMask(distance_mask, path=camdebug_folder, filename="distance")
+-        #print(f"DEBUG: masks={masks.shape}, distance_mask={distance_mask.shape}, #depth={depth.shape}, normal={normal.shape}, cam.size={cam.size}, H={H}, W={W}")
+-        masks = masks * distance_mask
+-        masks = masks * distance_mask
+-        masks, pred_phrases, boxes_filt = NormalSplit(masks, pred_phrases, boxes_filt, normal, prp.normal_split, camdebug_folder)
++        # [local patch] an image without any usable planar mask gets an all-zero mask instead of crashing the run
++        try:
++            detection.load_image(file_path)
++            boxes_filt, pred_phrases = detection.get_detection_output(text_prompts, with_logits=False)
++
++            # The box is represented by its top-left and bottom-right vertices.
++            for i in range(boxes_filt.size(0)):
++                boxes_filt[i] = boxes_filt[i] * torch.Tensor([W, H, W, H])
++                boxes_filt[i][:2] -= boxes_filt[i][2:] / 2
++                boxes_filt[i][2:] += boxes_filt[i][:2]
++
++            if add_previous:
++                boxes_filt, pred_phrases = AddPreviosBox(pred_phrases, boxes_filt, cam, previous_cam, camdebug_folder)
++            boxes_filt, pred_phrases = BoxSmaller(boxes_filt, pred_phrases)
++
++            # Segmentation from boxes
++            segmentation.load_image(file_path)
++            #masks = segmentation.get_segmentation_mask(boxes_filt)
++            masks = segmentation.get_segmentation_mask(boxes_filt)
++            # SAM erzeugt Masken in der Aufloesung der Bilddatei auf der Festplatte.
++            # Diese kann von der Kamera-Modell-Groesse abweichen (nach Undistortion).
++            if masks.shape[-2:] != (H, W):
++                masks = torch.nn.functional.interpolate(
++                    masks.float(), size=(H, W), mode='nearest')
++            distance_mask = MaskDistance(depth, normal, inv_K, prp.dis_thresh)
++            if prp.visdebug:
++                visualMask(distance_mask, path=camdebug_folder, filename="distance")
++            #print(f"DEBUG: masks={masks.shape}, distance_mask={distance_mask.shape}, #depth={depth.shape}, normal={normal.shape}, cam.size={cam.size}, H={H}, W={W}")
++            masks = masks * distance_mask
++            masks = masks * distance_mask
++            masks, pred_phrases, boxes_filt = NormalSplit(masks, pred_phrases, boxes_filt, normal, prp.normal_split, camdebug_folder)
+         
+-        masks_previous, pred_previous = FilterMask(masks, pred_phrases)
+-        add_previous = True
+-        previous_cam = LP3Cam(cam_info=cam, depth=depth, preds=pred_previous, masks=masks_previous)
++            masks_previous, pred_previous = FilterMask(masks, pred_phrases)
++            add_previous = True
++            previous_cam = LP3Cam(cam_info=cam, depth=depth, preds=pred_previous, masks=masks_previous)
++        except (RuntimeError, IndexError) as e:
++            if 'out of memory' in str(e): raise
++            print(f"[LP3] no planar mask for {image_name}: {type(e).__name__}: {str(e)[:80]}")
++            masks = torch.zeros((1, 1, H, W), dtype=torch.bool, device=device)
++            boxes_filt, pred_phrases = torch.zeros((0, 4)), []
+ 
+         mask_folder = os.path.join(output_folder, "mask")
+         os.makedirs(mask_folder, exist_ok=True)
+@@ -145,7 +159,9 @@ def LP3(model, prp, text_prompts, vis, device="cuda"):   # Set vis=True to visua
+         for mask in masks:
+             mask_use = mask_use + mask * num
+             num += 1
+-        np.save(os.path.join(mask_folder, image_name + ".npy"), mask_use.cpu().numpy())   
++        assert float(mask_use.max()) < 32767
++        np.save(os.path.join(mask_folder, image_name + ".npy.tmp.npy"), mask_use.cpu().numpy().astype(np.int16))   # [local patch] int16, atomic
++        os.replace(os.path.join(mask_folder, image_name + ".npy.tmp.npy"), os.path.join(mask_folder, image_name + ".npy"))
+ 
+         if vis:
+             image =  cv2.cvtColor(np.array(Image.open(file_path)), cv2.COLOR_RGB2BGR)
+diff --git a/scene/cameras.py b/scene/cameras.py
+index 7a6c6cc..99d464f 100644
+--- a/scene/cameras.py
++++ b/scene/cameras.py
+@@ -19,7 +19,64 @@ from common_utils.general_utils import PILtoTorch
+ from common_utils.graphics_utils import getWorld2View2, getProjectionMatrix, get_k, ThickenLines
+ 
+ 
++class _Compact:
++    """[local patch] keep a per-camera map in a compact dtype on data_device and hand it out in the dtype upstream uses.
++    Upstream holds 48 bytes/pixel per image (float32 image+normal, int64 masks); this holds 17 bytes/pixel."""
++    def __init__(self, store, out, scale=1):
++        self.store, self.out, self.scale = store, out, scale
++
++    def __set_name__(self, owner, name):
++        self.key = "_c_" + name
++
++    def __get__(self, obj, objtype=None):
++        if obj is None:
++            return self
++        v = obj.__dict__.get(self.key)
++        if v is None:
++            return None
++        v = v.to(self.out)
++        return v / self.scale if self.scale != 1 else v
++
++    def __set__(self, obj, v):
++        if v is not None:
++            v = (v * self.scale).round().to(self.store) if self.scale != 1 else v.to(self.store)
++        obj.__dict__[self.key] = v
++
++
++_PRIOR_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"   # [local patch]
++
++
++class _CompactHalf(_Compact):
++    """[local patch] prior map held at half resolution (every 2nd pixel) and handed out on the GPU at full resolution
++    (nearest). The priors come from 512-px DUSt3R maps (and are stored at half resolution on disk), so this only moves
++    plane-mask edges by at most one pixel, and it cuts the host memory of the priors by 4x (2,000+ images of 2 MP)."""
++    def __get__(self, obj, objtype=None):
++        if obj is None:
++            return self
++        v = obj.__dict__.get(self.key)
++        if v is None:
++            return None
++        H, W = obj.__dict__[self.key + "_hw"]
++        v = v.to(_PRIOR_DEVICE, non_blocking=True).to(self.out)
++        v = v.repeat_interleave(2, dim=-2).repeat_interleave(2, dim=-1)[..., :H, :W]
++        return v / self.scale if self.scale != 1 else v
++
++    def __set__(self, obj, v):
++        if v is not None:
++            obj.__dict__[self.key + "_hw"] = tuple(v.shape[-2:])
++            v = v[..., ::2, ::2]
++            v = ((v * self.scale).round().to(self.store) if self.scale != 1 else v.to(self.store)).contiguous().clone()
++        obj.__dict__[self.key] = v
++
++
+ class Camera(nn.Module):
++    gt_image = _Compact(torch.uint8, torch.float32, 255)     # 8-bit source images: lossless
++    canny_mask = _Compact(torch.uint8, torch.float32)        # binary
++    planarmask = _CompactHalf(torch.int16, torch.int64)      # plane ids
++    depth_conf = _CompactHalf(torch.uint8, torch.int64)      # binary
++    priornormal = _CompactHalf(torch.float16, torch.float32)
++    priordepth = _CompactHalf(torch.float32, torch.float32)  # [local patch]
++
+     def __init__(self, colmap_id, R, T, FoVx, FoVy, resolution, path, 
+                  params, image_name, uid, 
+                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, 
+@@ -58,17 +115,30 @@ class Camera(nn.Module):
+         canny_masker = torch.from_numpy(canny_mask).clamp(0.0, 1.0).to(self.data_device)
+         self.canny_mask = 1 - ThickenLines(canny_masker, kernel_size=5)
+ 
++        # [local patch] optional per-image loss mask <source>/masks/<stem>.png, 255 = use, 0 = ignore
++        self.loss_mask = None
++        lossmask_path = os.path.join(path, "masks", image_name[0] + ".png")
++        if os.path.exists(lossmask_path):
++            lm = np.array(Image.open(lossmask_path).convert("L").resize(resolution, Image.NEAREST)) > 127
++            self.loss_mask = torch.from_numpy(lm).to(self.data_device)   # bool (H, W)
++            self.canny_mask = self.canny_mask * self.loss_mask           # canny_mask gates depth-prior / normal losses
++
+         if os.path.exists(planarmask_path):
+-            planar_mask = cv2.resize(np.load(planarmask_path).squeeze(0), resolution, interpolation=cv2.INTER_NEAREST)
+-            self.planarmask = torch.from_numpy(planar_mask).to(self.data_device).to(torch.int64)   
++            planar_mask = cv2.resize(np.load(planarmask_path).squeeze(0).astype(np.int16), resolution, interpolation=cv2.INTER_NEAREST)
++            planar_mask = torch.from_numpy(planar_mask).to(torch.int64)
++            if self.loss_mask is not None:   # [local patch] masked on the host, before the compact store
++                planar_mask = planar_mask * self.loss_mask.cpu()
++            self.planarmask = planar_mask.to(self.data_device)
+         else:
+             self.planarmask = None
+ 
+         if os.path.exists(geomprior_folder): 
+-            self.priordepth, priornormal = LoadGeomprior(geomprior_folder, image_name[0], resolution, self.data_device)
+-            self.priornormal = priornormal.permute(2,0,1) 
++            priordepth, priornormal = LoadGeomprior(geomprior_folder, image_name[0], resolution, "cpu")
++            self.priordepth = priordepth.to(self.data_device)
++            self.priornormal = priornormal.permute(2,0,1).to(self.data_device)
+ 
+-            depthconf_mask = (np.load(depthconf_path) > params.conf_thresh).astype(int)
++            # [local patch] confidences are stored raw; upstream's normalisation by the maximum over all images is applied here
++            depthconf_mask = (np.load(depthconf_path).astype(np.float32) > params.conf_thresh * _conf_max(geomprior_folder)).astype(np.uint8)
+             depthconf = cv2.resize(depthconf_mask, resolution, interpolation=cv2.INTER_NEAREST)
+             self.depth_conf = torch.from_numpy(depthconf).clamp(0.0, 1.0).to(self.data_device) 
+             if params.use_weights:
+@@ -123,6 +193,14 @@ class MiniCam:
+ def LoadGeomprior(geomprior_folder, image_name, resolution, device="cuda"):
+     priordepth_path = os.path.join(geomprior_folder, "aligned_depth", image_name + ".npy")
+     priornormal_path = os.path.join(geomprior_folder, "prior_normal", image_name + ".npy")
+-    priordepth = cv2.resize(np.load(priordepth_path), resolution, interpolation=cv2.INTER_NEAREST)
+-    priornormal = cv2.resize(np.load(priornormal_path), resolution, interpolation=cv2.INTER_NEAREST)
+-    return torch.from_numpy(priordepth).to(device), torch.from_numpy(priornormal).to(device)
+\ No newline at end of file
++    priordepth = cv2.resize(np.load(priordepth_path).astype(np.float32), resolution, interpolation=cv2.INTER_NEAREST)
++    priornormal = cv2.resize(np.load(priornormal_path).astype(np.float32), resolution, interpolation=cv2.INTER_NEAREST)   # [local patch] float16 on disk
++    return torch.from_numpy(priordepth).to(device), torch.from_numpy(priornormal).to(device)
++
++_CONF_MAX = {}
++def _conf_max(geomprior_folder):
++    """[local patch] global confidence maximum written by geomprior/dataloader.py (1.0 = maps already normalised)."""
++    if geomprior_folder not in _CONF_MAX:
++        p = os.path.join(geomprior_folder, "conf_max.json")
++        _CONF_MAX[geomprior_folder] = float(json.load(open(p))["conf_max"]) if os.path.exists(p) else 1.0
++    return _CONF_MAX[geomprior_folder]
+diff --git a/scene/dataset_readers.py b/scene/dataset_readers.py
+index e268ccd..260d9f9 100644
+--- a/scene/dataset_readers.py
++++ b/scene/dataset_readers.py
+@@ -122,7 +122,8 @@ def readColmapSceneInfo(path, eval, llffhold=8):
+     if os.path.exists(bin_path):
+         xyz, rgb, points3d = read_points3D_binary(bin_path)
+         print("Converting point3d.bin to .ply.")
+-        storePly(ply_path, xyz, rgb)
++        storePly(ply_path + ".tmp%d.ply" % os.getpid(), xyz, rgb)   # [local patch] atomic: several LP3 processes read the scene at once
++        os.replace(ply_path + ".tmp%d.ply" % os.getpid(), ply_path)
+     else:
+         points3d = None
+ 
+@@ -138,10 +139,12 @@ def readColmapSceneInfo(path, eval, llffhold=8):
+             print("read train/test image names from json file.\n")
+             train_cam_infos = []
+             test_cam_infos = []
++            # [local patch] image_name is a (stem, ext) tuple: compare the stem; sets for speed
++            train_set, test_set = set(train_list), set(test_list)
+             for cam in cam_infos:
+-                if cam.image_name in train_list:
++                if cam.image_name[0] in train_set:
+                     train_cam_infos.append(cam)
+-                elif cam.image_name in test_list:
++                elif cam.image_name[0] in test_set:
+                     test_cam_infos.append(cam)
+                 else:
+                     print(f"can not find image in the split file: {cam.image_name}\n")
+diff --git a/scene/gaussian_model.py b/scene/gaussian_model.py
+index 39941d8..5942637 100644
+--- a/scene/gaussian_model.py
++++ b/scene/gaussian_model.py
+@@ -249,9 +249,8 @@ class GaussianModel:
+         rotation = self._rotation.detach().cpu().numpy()
+ 
+         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+-        elements = np.empty(xyz.shape[0], dtype=dtype_full)
+-        attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+-        elements[:] = list(map(tuple, attributes))
++        attributes = np.ascontiguousarray(np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1), dtype=np.float32)
++        elements = attributes.view(dtype_full).reshape(-1)   # [local patch] same bytes, without a Python tuple per Gaussian
+         el = PlyElement.describe(elements, 'vertex')
+         PlyData([el]).write(path)
+         print(f"Number of points: {xyz.shape[0]}")
+diff --git a/train.py b/train.py
+index 4328cca..ab3d037 100644
+--- a/train.py
++++ b/train.py
+@@ -27,8 +27,13 @@ from planar.training_report import prepare_output_and_logger, training_report
+ # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
+ # os.environ['TORCH_USE_CUDA_DSA'] = '1'
+ 
+-def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_iterations, checkpoint):
++def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_iterations, checkpoint, early_stop_delta=-1.0):
+     first_iter = 0
++    # [local patch] validation log, best checkpoint, early stopping, plain-text progress lines
++    import json, time
++    t_start = t_log = time.time()
++    metrics_log, best_psnr, prev_psnr, stop_now = [], -1.0, None, False
++    nonfinite_grads = 0
+     tb_writer = prepare_output_and_logger(dataset)
+ 
+     gaussians = GaussianModel(dataset.sh_degree)
+@@ -127,6 +132,11 @@ def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_
+             depth_normal = render_pkg["depth_normal"]
+ 
+         ### Loss
++        # [local patch] exclude masked pixels (people, screens ...) from the photometric loss
++        if getattr(viewpoint_cam, "loss_mask", None) is not None:
++            loss_mask = viewpoint_cam.loss_mask.cuda()
++            image = image * loss_mask
++            gt_image = gt_image * loss_mask
+         ssim_loss = (1.0 - ssim(image, gt_image))
+         Ll1 = l1_loss(image, gt_image)
+         image_loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss
+@@ -171,6 +181,13 @@ def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_
+             loss += dn_loss
+         
+         loss.backward()
++        # [local patch] non-finite gradients of single Gaussians would turn them into NaN for good under Adam: zero them
++        for group in gaussians.optimizer.param_groups:
++            g = group["params"][0].grad
++            if g is not None:
++                if group["name"] == "xyz":
++                    nonfinite_grads += int((~torch.isfinite(g)).any(dim=1).sum())
++                torch.nan_to_num_(g, nan=0.0, posinf=0.0, neginf=0.0)
+         iter_end.record()
+ 
+         with torch.no_grad():
+@@ -196,9 +213,33 @@ def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_
+                 progress_bar.close()
+ 
+             # Log and save
+-            training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_deploss, prior_normloss, co_planar, 
++            if iteration % 500 == 0:   # [local patch] plain progress line for train.log
++                now = time.time()
++                print("\n[PROGRESS] iter {} / {}  {:.2f} it/s  loss {:.5f}  gaussians {}  elapsed {:.0f} s".format(
++                    iteration, opt.iterations, 500.0 / max(now - t_log, 1e-6), loss.item(), len(gaussians.get_xyz), now - t_start), flush=True)
++                t_log = now
++            val = training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_deploss, prior_normloss, co_planar, 
+                             l1_loss, iter_start.elapsed_time(iter_end), test_iters, scene, render, (pipe, background), vis_planar=(iteration >= opt.planar_iteration))
+-            if (iteration in saving_iterations):
++            is_best = False
++            if val is not None:
++                # [local patch] metrics log, best checkpoint (state exactly as evaluated), early stopping
++                val.update(step=iteration, elapsed_s=round(time.time() - t_start, 1), num_gaussians=int(gaussians.get_xyz.shape[0]))
++                print("[ITER {}] non-finite position gradients zeroed so far: {}".format(iteration, nonfinite_grads))
++                metrics_log.append(val)
++                with open(os.path.join(scene.model_path, "train_metrics.json"), "w") as f:
++                    json.dump(metrics_log, f, indent=1)
++                if val["psnr"] > best_psnr:
++                    best_psnr, is_best = val["psnr"], True
++                    with open(os.path.join(scene.model_path, "best_iteration.txt"), "w") as f:
++                        f.write(str(iteration))
++                if early_stop_delta > 0 and iteration > opt.densify_until_iter and iteration > opt.priornormal_iteration \
++                        and prev_psnr is not None and val["psnr"] - prev_psnr < early_stop_delta:
++                    stop_now = True
++                    print("\n[ITER {}] Early stop: validation PSNR {:.3f} vs {:.3f} at the previous evaluation (< {} dB gain)".format(
++                        iteration, val["psnr"], prev_psnr, early_stop_delta))
++                prev_psnr = val["psnr"]
++                t_log = time.time()
++            if (iteration in saving_iterations) or is_best or stop_now:
+                 print("\n[ITER {}] Saving Gaussians".format(iteration))
+                 scene.save(iteration)
+             
+@@ -224,9 +265,14 @@ def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_
+                 gaussians.optimizer.step()
+                 gaussians.optimizer.zero_grad(set_to_none = True)
+     
+-            if (iteration in checkpoint_iterations):
++            if iteration in checkpoint_iterations:   # [local patch] no optimizer-state checkpoint at an early stop (host RAM)
+                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
+                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
++            if stop_now:   # [local patch]
++                with open(os.path.join(scene.model_path, "last_iteration.txt"), "w") as f:
++                    f.write(str(iteration))
++                progress_bar.close()
++                break
+ 
+             if iteration % 500 == 0:
+                 torch.cuda.empty_cache()
+@@ -246,6 +292,7 @@ if __name__ == "__main__":
+     parser.add_argument("--quiet", action="store_true")
+     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--start_checkpoint", type=str, default = None)     
++    parser.add_argument("--early_stop_delta", type=float, default=-1.0)   # [local patch] dB; <= 0 disables early stopping
+     args = parser.parse_args(sys.argv[1:])
+ 
+     print("Optimizing " + args.model_path)
+@@ -254,7 +301,7 @@ if __name__ == "__main__":
+     safe_state(args.quiet)
+     torch.autograd.set_detect_anomaly(args.detect_anomaly)
+     training(lp.extract(args), op.extract(args), pp.extract(args), pr.extract(args), args.test_iterations,  args.save_iterations, 
+-             args.checkpoint_iterations, args.start_checkpoint)
++             args.checkpoint_iterations, args.start_checkpoint, args.early_stop_delta)
+     print("\nTraining complete.")
+ 
+ 

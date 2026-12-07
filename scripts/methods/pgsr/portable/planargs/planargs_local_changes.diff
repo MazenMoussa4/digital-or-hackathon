@@ -1,0 +1,284 @@
+diff --git a/planar/training_report.py b/planar/training_report.py
+index 188f095..1c0186e 100644
+--- a/planar/training_report.py
++++ b/planar/training_report.py
+@@ -4,7 +4,9 @@ import torch
+ import uuid
+ from argparse import Namespace
+ from scene import Scene
+-from common_utils.loss_utils import psnr
++from common_utils.loss_utils import psnr, ssim
++import json, time
++_LPIPS = None   # [local patch] cached LPIPS(vgg) criterion
+ from planar.visualize import visualDepth, visualNorm, visualMask, visualSegmask
+ 
+ try:
+@@ -63,6 +65,8 @@ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_
+             if config['cameras'] and len(config['cameras']) > 0:
+                 l1_test = 0.0
+                 psnr_test = 0.0
++                ssim_test = 0.0
++                lpips_test = 0.0
+                 for idx, viewpoint in enumerate(config['cameras']):
+                     out = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+                     image = out["render"].clamp(0.0, 1.0)
+@@ -114,12 +118,35 @@ def training_report(tb_writer, iteration, Ll1, loss, dn_loss, plane_loss, prior_
+                                 segmask_pic = visualSegmask(viewpoint.planarmask)
+                                 tb_writer.add_images(config['name'] + "_view_{}/planar_segmask".format(viewpoint.image_name), segmask_pic[None], global_step=iteration)
+                     
++                    # [local patch] masked pixels are excluded (set to 0 in both images); SSIM/LPIPS on the test split
++                    if getattr(viewpoint, "loss_mask", None) is not None:
++                        lm = viewpoint.loss_mask.cuda()
++                        image = image * lm
++                        gt_image = gt_image * lm
+                     l1_test += l1_loss(image, gt_image).mean().double()
+                     psnr_test += psnr(image, gt_image).mean().double()
++                    if config['name'] == 'test':
++                        global _LPIPS
++                        if _LPIPS is None:
++                            from lpipsPyTorch.modules.lpips import LPIPS
++                            _LPIPS = LPIPS('vgg', '0.1').cuda().eval()
++                        ssim_test += ssim(image, gt_image).mean().double()
++                        lpips_test += _LPIPS(image[None], gt_image[None]).mean().double()
+ 
+                 psnr_test /= len(config['cameras'])
+                 l1_test /= len(config['cameras'])
++                ssim_test /= len(config['cameras'])
++                lpips_test /= len(config['cameras'])
+                 print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
++                if config['name'] == 'test':
++                    print("[ITER {}] Evaluating test: SSIM {} LPIPS(vgg) {}".format(iteration, ssim_test, lpips_test))
++                with open(os.path.join(scene.model_path, "eval_log.jsonl"), "a") as f:
++                    f.write(json.dumps({"iteration": iteration, "split": config['name'], "n_views": len(config['cameras']),
++                                        "l1": float(l1_test), "psnr": float(psnr_test),
++                                        "ssim": float(ssim_test) if config['name'] == 'test' else None,
++                                        "lpips_vgg": float(lpips_test) if config['name'] == 'test' else None,
++                                        "n_gaussians": int(scene.gaussians.get_xyz.shape[0]),
++                                        "time": time.time()}) + "\n")
+                 if tb_writer:
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+diff --git a/run_geomprior.py b/run_geomprior.py
+index f72d199..837e27b 100644
+--- a/run_geomprior.py
++++ b/run_geomprior.py
+@@ -6,7 +6,9 @@ from geomprior.dataloader import GroupAlign
+ from scene.dataset_readers import readColmapSceneInfo
+ 
+ def get_numeric_part(filename):
+-    return int(''.join(filter(str.isdigit, filename)))
++    # [local patch] natural sort key; upstream int(''.join(digits)) crashes on names without digits
++    import re
++    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', filename)]
+ 
+ # Sampling-based grouping is used to ensure that each image group covers the entire scene.
+ def GroupFiles(data_dir, output_dir, ckpt, group_size, vis):
+@@ -24,6 +26,11 @@ def GroupFiles(data_dir, output_dir, ckpt, group_size, vis):
+     for idx, group in enumerate(groups, 1):
+         group_folder = os.path.join(output_dir, f"_group{idx}")
+         os.makedirs(group_folder, exist_ok=True)
++        # [local patch] resumable: confs are written last, so a group with all confs is complete
++        if all(os.path.exists(os.path.join(group_folder, "confs", os.path.splitext(f)[0] + ".npy")) for f in group):
++            print(f"group {idx}/{num_groups}: already done, skipped")
++            continue
++        print(f"group {idx}/{num_groups}: {len(group)} images", flush=True)
+         DUSt3R(data_dir, group_folder, ckpt, group, vis)  # Set vis=True to save the reconstructed dense point cloud from DUSt3R.
+ 
+     print(f"Finish depth predicting.")
+diff --git a/run_lp3.py b/run_lp3.py
+index 838f381..23b45ea 100644
+--- a/run_lp3.py
++++ b/run_lp3.py
+@@ -104,39 +104,46 @@ def LP3(model, prp, text_prompts, vis, device="cuda"):   # Set vis=True to visua
+         else:
+             camdebug_folder = None
+ 
+-        detection.load_image(file_path)
+-        boxes_filt, pred_phrases = detection.get_detection_output(text_prompts, with_logits=False)
+-
+-        # The box is represented by its top-left and bottom-right vertices.
+-        for i in range(boxes_filt.size(0)):
+-            boxes_filt[i] = boxes_filt[i] * torch.Tensor([W, H, W, H])
+-            boxes_filt[i][:2] -= boxes_filt[i][2:] / 2
+-            boxes_filt[i][2:] += boxes_filt[i][:2]
+-
+-        if add_previous:
+-            boxes_filt, pred_phrases = AddPreviosBox(pred_phrases, boxes_filt, cam, previous_cam, camdebug_folder)
+-        boxes_filt, pred_phrases = BoxSmaller(boxes_filt, pred_phrases)
+-
+-        # Segmentation from boxes
+-        segmentation.load_image(file_path)
+-        #masks = segmentation.get_segmentation_mask(boxes_filt)
+-        masks = segmentation.get_segmentation_mask(boxes_filt)
+-        # SAM erzeugt Masken in der Aufloesung der Bilddatei auf der Festplatte.
+-        # Diese kann von der Kamera-Modell-Groesse abweichen (nach Undistortion).
+-        if masks.shape[-2:] != (H, W):
+-            masks = torch.nn.functional.interpolate(
+-                masks.float(), size=(H, W), mode='nearest')
+-        distance_mask = MaskDistance(depth, normal, inv_K, prp.dis_thresh)
+-        if prp.visdebug:
+-            visualMask(distance_mask, path=camdebug_folder, filename="distance")
+-        #print(f"DEBUG: masks={masks.shape}, distance_mask={distance_mask.shape}, #depth={depth.shape}, normal={normal.shape}, cam.size={cam.size}, H={H}, W={W}")
+-        masks = masks * distance_mask
+-        masks = masks * distance_mask
+-        masks, pred_phrases, boxes_filt = NormalSplit(masks, pred_phrases, boxes_filt, normal, prp.normal_split, camdebug_folder)
++        # [local patch] an image without any usable planar mask gets an all-zero mask instead of crashing the run
++        try:
++            detection.load_image(file_path)
++            boxes_filt, pred_phrases = detection.get_detection_output(text_prompts, with_logits=False)
++
++            # The box is represented by its top-left and bottom-right vertices.
++            for i in range(boxes_filt.size(0)):
++                boxes_filt[i] = boxes_filt[i] * torch.Tensor([W, H, W, H])
++                boxes_filt[i][:2] -= boxes_filt[i][2:] / 2
++                boxes_filt[i][2:] += boxes_filt[i][:2]
++
++            if add_previous:
++                boxes_filt, pred_phrases = AddPreviosBox(pred_phrases, boxes_filt, cam, previous_cam, camdebug_folder)
++            boxes_filt, pred_phrases = BoxSmaller(boxes_filt, pred_phrases)
++
++            # Segmentation from boxes
++            segmentation.load_image(file_path)
++            #masks = segmentation.get_segmentation_mask(boxes_filt)
++            masks = segmentation.get_segmentation_mask(boxes_filt)
++            # SAM erzeugt Masken in der Aufloesung der Bilddatei auf der Festplatte.
++            # Diese kann von der Kamera-Modell-Groesse abweichen (nach Undistortion).
++            if masks.shape[-2:] != (H, W):
++                masks = torch.nn.functional.interpolate(
++                    masks.float(), size=(H, W), mode='nearest')
++            distance_mask = MaskDistance(depth, normal, inv_K, prp.dis_thresh)
++            if prp.visdebug:
++                visualMask(distance_mask, path=camdebug_folder, filename="distance")
++            #print(f"DEBUG: masks={masks.shape}, distance_mask={distance_mask.shape}, #depth={depth.shape}, normal={normal.shape}, cam.size={cam.size}, H={H}, W={W}")
++            masks = masks * distance_mask
++            masks = masks * distance_mask
++            masks, pred_phrases, boxes_filt = NormalSplit(masks, pred_phrases, boxes_filt, normal, prp.normal_split, camdebug_folder)
+         
+-        masks_previous, pred_previous = FilterMask(masks, pred_phrases)
+-        add_previous = True
+-        previous_cam = LP3Cam(cam_info=cam, depth=depth, preds=pred_previous, masks=masks_previous)
++            masks_previous, pred_previous = FilterMask(masks, pred_phrases)
++            add_previous = True
++            previous_cam = LP3Cam(cam_info=cam, depth=depth, preds=pred_previous, masks=masks_previous)
++        except (RuntimeError, IndexError) as e:
++            if 'out of memory' in str(e): raise
++            print(f"[LP3] no planar mask for {image_name}: {type(e).__name__}: {str(e)[:80]}")
++            masks = torch.zeros((1, 1, H, W), dtype=torch.bool, device=device)
++            boxes_filt, pred_phrases = torch.zeros((0, 4)), []
+ 
+         mask_folder = os.path.join(output_folder, "mask")
+         os.makedirs(mask_folder, exist_ok=True)
+diff --git a/scene/cameras.py b/scene/cameras.py
+index 7a6c6cc..20a9862 100644
+--- a/scene/cameras.py
++++ b/scene/cameras.py
+@@ -19,7 +19,37 @@ from common_utils.general_utils import PILtoTorch
+ from common_utils.graphics_utils import getWorld2View2, getProjectionMatrix, get_k, ThickenLines
+ 
+ 
++class _Compact:
++    """[local patch] keep a per-camera map in a compact dtype on data_device and hand it out in the dtype upstream uses.
++    Upstream holds 48 bytes/pixel per image (float32 image+normal, int64 masks); this holds 17 bytes/pixel."""
++    def __init__(self, store, out, scale=1):
++        self.store, self.out, self.scale = store, out, scale
++
++    def __set_name__(self, owner, name):
++        self.key = "_c_" + name
++
++    def __get__(self, obj, objtype=None):
++        if obj is None:
++            return self
++        v = obj.__dict__.get(self.key)
++        if v is None:
++            return None
++        v = v.to(self.out)
++        return v / self.scale if self.scale != 1 else v
++
++    def __set__(self, obj, v):
++        if v is not None:
++            v = (v * self.scale).round().to(self.store) if self.scale != 1 else v.to(self.store)
++        obj.__dict__[self.key] = v
++
++
+ class Camera(nn.Module):
++    gt_image = _Compact(torch.uint8, torch.float32, 255)     # 8-bit source images: lossless
++    canny_mask = _Compact(torch.uint8, torch.float32)        # binary
++    planarmask = _Compact(torch.int16, torch.int64)          # plane ids
++    depth_conf = _Compact(torch.uint8, torch.int64)          # binary
++    priornormal = _Compact(torch.float16, torch.float32)
++
+     def __init__(self, colmap_id, R, T, FoVx, FoVy, resolution, path, 
+                  params, image_name, uid, 
+                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, 
+@@ -58,9 +88,19 @@ class Camera(nn.Module):
+         canny_masker = torch.from_numpy(canny_mask).clamp(0.0, 1.0).to(self.data_device)
+         self.canny_mask = 1 - ThickenLines(canny_masker, kernel_size=5)
+ 
++        # [local patch] optional per-image loss mask <source>/masks/<stem>.png, 255 = use, 0 = ignore
++        self.loss_mask = None
++        lossmask_path = os.path.join(path, "masks", image_name[0] + ".png")
++        if os.path.exists(lossmask_path):
++            lm = np.array(Image.open(lossmask_path).convert("L").resize(resolution, Image.NEAREST)) > 127
++            self.loss_mask = torch.from_numpy(lm).to(self.data_device)   # bool (H, W)
++            self.canny_mask = self.canny_mask * self.loss_mask           # canny_mask gates depth-prior / normal losses
++
+         if os.path.exists(planarmask_path):
+             planar_mask = cv2.resize(np.load(planarmask_path).squeeze(0), resolution, interpolation=cv2.INTER_NEAREST)
+             self.planarmask = torch.from_numpy(planar_mask).to(self.data_device).to(torch.int64)   
++            if self.loss_mask is not None:
++                self.planarmask = self.planarmask * self.loss_mask
+         else:
+             self.planarmask = None
+ 
+diff --git a/scene/dataset_readers.py b/scene/dataset_readers.py
+index e268ccd..e58dcae 100644
+--- a/scene/dataset_readers.py
++++ b/scene/dataset_readers.py
+@@ -138,10 +138,12 @@ def readColmapSceneInfo(path, eval, llffhold=8):
+             print("read train/test image names from json file.\n")
+             train_cam_infos = []
+             test_cam_infos = []
++            # [local patch] image_name is a (stem, ext) tuple: compare the stem; sets for speed
++            train_set, test_set = set(train_list), set(test_list)
+             for cam in cam_infos:
+-                if cam.image_name in train_list:
++                if cam.image_name[0] in train_set:
+                     train_cam_infos.append(cam)
+-                elif cam.image_name in test_list:
++                elif cam.image_name[0] in test_set:
+                     test_cam_infos.append(cam)
+                 else:
+                     print(f"can not find image in the split file: {cam.image_name}\n")
+diff --git a/submodules/diff-plane-rasterization/diff_plane_rasterization.egg-info/PKG-INFO b/submodules/diff-plane-rasterization/diff_plane_rasterization.egg-info/PKG-INFO
+index fec747e..8135050 100644
+--- a/submodules/diff-plane-rasterization/diff_plane_rasterization.egg-info/PKG-INFO
++++ b/submodules/diff-plane-rasterization/diff_plane_rasterization.egg-info/PKG-INFO
+@@ -1,5 +1,4 @@
+-Metadata-Version: 2.4
++Metadata-Version: 2.1
+ Name: diff_plane_rasterization
+ Version: 0.0.0
+ License-File: LICENSE.md
+-Dynamic: license-file
+diff --git a/submodules/pytorch3d/pytorch3d/_C.cpython-310-x86_64-linux-gnu.so b/submodules/pytorch3d/pytorch3d/_C.cpython-310-x86_64-linux-gnu.so
+index 30b0411..ba924ba 100755
+Binary files a/submodules/pytorch3d/pytorch3d/_C.cpython-310-x86_64-linux-gnu.so and b/submodules/pytorch3d/pytorch3d/_C.cpython-310-x86_64-linux-gnu.so differ
+diff --git a/submodules/simple-knn/simple_knn/_C.cpython-310-x86_64-linux-gnu.so b/submodules/simple-knn/simple_knn/_C.cpython-310-x86_64-linux-gnu.so
+index fa4d9b7..2a7caec 100755
+Binary files a/submodules/simple-knn/simple_knn/_C.cpython-310-x86_64-linux-gnu.so and b/submodules/simple-knn/simple_knn/_C.cpython-310-x86_64-linux-gnu.so differ
+diff --git a/train.py b/train.py
+index 4328cca..bef4bb8 100644
+--- a/train.py
++++ b/train.py
+@@ -127,6 +127,11 @@ def training(dataset, opt, pipe, prp, test_iters, saving_iterations, checkpoint_
+             depth_normal = render_pkg["depth_normal"]
+ 
+         ### Loss
++        # [local patch] exclude masked pixels (people, screens ...) from the photometric loss
++        if getattr(viewpoint_cam, "loss_mask", None) is not None:
++            loss_mask = viewpoint_cam.loss_mask.cuda()
++            image = image * loss_mask
++            gt_image = gt_image * loss_mask
+         ssim_loss = (1.0 - ssim(image, gt_image))
+         Ll1 = l1_loss(image, gt_image)
+         image_loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss

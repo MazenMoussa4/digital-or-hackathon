@@ -1,0 +1,249 @@
+diff --git a/examples/datasets/colmap.py b/examples/datasets/colmap.py
+index 6c21f2c6..488c4739 100644
+--- a/examples/datasets/colmap.py
++++ b/examples/datasets/colmap.py
+@@ -62,11 +62,17 @@ class Parser:
+         factor: int = 1,
+         normalize: bool = False,
+         test_every: int = 8,
++        test_list: Optional[str] = None,
+     ):
+         self.data_dir = data_dir
+         self.factor = factor
+         self.normalize = normalize
+         self.test_every = test_every
++        # [medtech] explicit held-out list (COLMAP image names, one per line; the extension is ignored).
++        self.test_names = None
++        if test_list is not None:
++            with open(test_list) as f:
++                self.test_names = {os.path.splitext(l.strip())[0] for l in f if l.strip()}
+ 
+         colmap_dir = os.path.join(data_dir, "sparse/0/")
+         if not os.path.exists(colmap_dir):
+@@ -198,6 +204,13 @@ class Parser:
+         colmap_to_image = dict(zip(colmap_files, image_files))
+         image_paths = [os.path.join(image_dir, colmap_to_image[f]) for f in image_names]
+ 
++        # [medtech] optional per-image masks (255 = use): <data_dir>/masks[_<factor>]/<image name without ext>.png
++        mask_dir = os.path.join(data_dir, "masks" + image_dir_suffix)
++        mask_paths = [os.path.join(mask_dir, os.path.splitext(f)[0] + ".png") for f in image_names]
++        self.mask_paths = [m if os.path.isfile(m) else None for m in mask_paths]
++        self.has_image_masks = any(m is not None for m in self.mask_paths)
++        print(f"[Parser] {sum(m is not None for m in self.mask_paths)} per-image masks found in {mask_dir}.")
++
+         # 3D points and {image_name -> [point_idx]}
+         points = manager.points3D.astype(np.float32)
+         points_err = manager.point3D_errors.astype(np.float32)
+@@ -363,10 +376,21 @@ class Dataset:
+         self.patch_size = patch_size
+         self.load_depths = load_depths
+         indices = np.arange(len(self.parser.image_names))
+-        if split == "train":
++        if self.parser.test_names is not None:
++            # [medtech] explicit held-out list instead of "every N-th image"
++            is_test = np.array(
++                [
++                    os.path.splitext(n)[0] in self.parser.test_names
++                    for n in self.parser.image_names
++                ]
++            )
++            assert is_test.any(), "none of the names in the test list is in the COLMAP model"
++            self.indices = indices[~is_test] if split == "train" else indices[is_test]
++        elif split == "train":
+             self.indices = indices[indices % self.parser.test_every != 0]
+         else:
+             self.indices = indices[indices % self.parser.test_every == 0]
++        print(f"[Dataset] split={split}: {len(self.indices)} images.")
+ 
+     def __len__(self):
+         return len(self.indices)
+@@ -379,6 +403,14 @@ class Dataset:
+         params = self.parser.params_dict[camera_id]
+         camtoworlds = self.parser.camtoworlds[index]
+         mask = self.parser.mask_dict[camera_id]
++        if self.parser.has_image_masks and len(params) == 0:
++            # [medtech] per-image mask, True = pixel is used in the loss (undistorted images only)
++            mask = np.ones(image.shape[:2], dtype=bool)
++            if self.parser.mask_paths[index] is not None:
++                m = cv2.imread(self.parser.mask_paths[index], cv2.IMREAD_GRAYSCALE)
++                if m.shape[:2] != image.shape[:2]:
++                    m = cv2.resize(m, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST)
++                mask = m > 127
+ 
+         if len(params) > 0:
+             # Images are distorted. Undistort them.
+@@ -396,6 +428,8 @@ class Dataset:
+             x = np.random.randint(0, max(w - self.patch_size, 1))
+             y = np.random.randint(0, max(h - self.patch_size, 1))
+             image = image[y : y + self.patch_size, x : x + self.patch_size]
++            if mask is not None and self.parser.has_image_masks:
++                mask = mask[y : y + self.patch_size, x : x + self.patch_size]
+             K[0, 2] -= x
+             K[1, 2] -= y
+ 
+diff --git a/examples/simple_trainer.py b/examples/simple_trainer.py
+index 6a30be73..3f6e841a 100644
+--- a/examples/simple_trainer.py
++++ b/examples/simple_trainer.py
+@@ -59,6 +59,15 @@ class Config:
+     result_dir: str = "results/garden"
+     # Every N images there is a test image
+     test_every: int = 8
++    # [medtech] Text file with the held-out image names (COLMAP names, one per line). Replaces test_every.
++    test_list: Optional[str] = None
++    # [medtech] Write the GT|render PNG of every validation image at each evaluation
++    eval_save_images: bool = True
++    # [medtech] Early stopping on validation PSNR: stop when the gain over the previous evaluation is below this
++    # value (dB) and both evaluations lie at or after `early_stop_after`. None = no early stopping.
++    early_stop_min_delta: Optional[float] = None
++    # [medtech] First step from which early stopping may compare evaluations (default: strategy.refine_stop_iter)
++    early_stop_after: Optional[int] = None
+     # Random crop size for training  (experimental)
+     patch_size: Optional[int] = None
+     # A global scaler that applies to the scene size related parameters
+@@ -326,6 +335,7 @@ class Runner:
+         os.makedirs(self.render_dir, exist_ok=True)
+         self.ply_dir = f"{cfg.result_dir}/ply"
+         os.makedirs(self.ply_dir, exist_ok=True)
++        self.val_history = []  # [medtech] one record per evaluation
+ 
+         # Tensorboard
+         self.writer = SummaryWriter(log_dir=f"{cfg.result_dir}/tb")
+@@ -336,6 +346,7 @@ class Runner:
+             factor=cfg.data_factor,
+             normalize=cfg.normalize_world_space,
+             test_every=cfg.test_every,
++            test_list=cfg.test_list,
+         )
+         self.trainset = Dataset(
+             self.parser,
+@@ -680,6 +691,10 @@ class Runner:
+             )
+ 
+             # loss
++            if masks is not None:
++                # [medtech] masked pixels (mask False) are zero in render and target -> no loss, no gradient
++                colors = colors * masks[..., None]
++                pixels = pixels * masks[..., None]
+             l1loss = F.l1_loss(colors, pixels)
+             ssimloss = 1.0 - fused_ssim(
+                 colors.permute(0, 3, 1, 2), pixels.permute(0, 3, 1, 2), padding="valid"
+@@ -881,9 +896,14 @@ class Runner:
+                 assert_never(self.cfg.strategy)
+ 
+             # eval the full set
++            stop_now = False
+             if step in [i - 1 for i in cfg.eval_steps]:
+-                self.eval(step)
++                val_stats = self.eval(step)
+                 self.render_traj(step)
++                if val_stats is not None:
++                    stop_now = self.track_validation(
++                        step, val_stats, time.time() - global_tic
++                    )
+ 
+             # run compression
+             if cfg.compression is not None and step in [i - 1 for i in cfg.eval_steps]:
+@@ -902,6 +922,9 @@ class Runner:
+                 # Update the scene.
+                 self.viewer.update(step, num_train_rays_per_step)
+ 
++            if stop_now:  # [medtech] early stopping
++                break
++
+     @torch.no_grad()
+     def eval(self, step: int, stage: str = "val"):
+         """Entry for evaluation."""
+@@ -939,16 +962,20 @@ class Runner:
+             ellipse_time += max(time.time() - tic, 1e-10)
+ 
+             colors = torch.clamp(colors, 0.0, 1.0)
++            if masks is not None:
++                # [medtech] masked pixels are black in both images (the render is zeroed in rasterize_splats)
++                pixels = pixels * masks[..., None]
+             canvas_list = [pixels, colors]
+ 
+             if world_rank == 0:
+                 # write images
+-                canvas = torch.cat(canvas_list, dim=2).squeeze(0).cpu().numpy()
+-                canvas = (canvas * 255).astype(np.uint8)
+-                imageio.imwrite(
+-                    f"{self.render_dir}/{stage}_step{step}_{i:04d}.png",
+-                    canvas,
+-                )
++                if cfg.eval_save_images:
++                    canvas = torch.cat(canvas_list, dim=2).squeeze(0).cpu().numpy()
++                    canvas = (canvas * 255).astype(np.uint8)
++                    imageio.imwrite(
++                        f"{self.render_dir}/{stage}_step{step}_{i:04d}.png",
++                        canvas,
++                    )
+ 
+                 pixels_p = pixels.permute(0, 3, 1, 2)  # [1, 3, H, W]
+                 colors_p = colors.permute(0, 3, 1, 2)  # [1, 3, H, W]
+@@ -992,6 +1019,65 @@ class Runner:
+             for k, v in stats.items():
+                 self.writer.add_scalar(f"{stage}/{k}", v, step)
+             self.writer.flush()
++            return stats
++
++    @torch.no_grad()
++    def save_snapshot(self, tag: str, step: int):
++        """[medtech] Checkpoint + PLY of the current model (the state that was just evaluated)."""
++        data = {"step": step, "splats": self.splats.state_dict()}
++        if self.cfg.pose_opt:
++            data["pose_adjust"] = self.pose_adjust.state_dict()
++        if self.cfg.app_opt:
++            data["app_module"] = self.app_module.state_dict()
++        torch.save(data, f"{self.ckpt_dir}/ckpt_{tag}_rank{self.world_rank}.pt")
++        if not self.cfg.app_opt:
++            export_splats(
++                means=self.splats["means"],
++                scales=self.splats["scales"],
++                quats=self.splats["quats"],
++                opacities=self.splats["opacities"],
++                sh0=self.splats["sh0"],
++                shN=self.splats["shN"],
++                format="ply",
++                save_to=f"{self.ply_dir}/point_cloud_{tag}.ply",
++            )
++
++    @torch.no_grad()
++    def track_validation(self, step: int, stats: Dict, elapsed: float) -> bool:
++        """[medtech] Metrics history, best checkpoint, early stopping. Returns True if training should stop."""
++        cfg = self.cfg
++        rec = {
++            "step": step + 1,
++            "psnr": stats["psnr"],
++            "ssim": stats["ssim"],
++            "lpips": stats["lpips"],
++            "elapsed_s": elapsed,
++            "num_gaussians": stats["num_GS"],
++        }
++        is_best = all(rec["psnr"] > r["psnr"] for r in self.val_history)
++        self.val_history.append(rec)
++        with open(f"{cfg.result_dir}/train_metrics.json", "w") as f:
++            json.dump(self.val_history, f, indent=1)
++        if is_best:
++            self.save_snapshot("best", step)
++            print(f"[val] step {step + 1}: best PSNR so far ({rec['psnr']:.3f}), saved ckpt_best")
++        if cfg.early_stop_min_delta is None or len(self.val_history) < 2:
++            return False
++        after = cfg.early_stop_after
++        if after is None:
++            after = getattr(cfg.strategy, "refine_stop_iter", 0)
++        prev = self.val_history[-2]
++        gain = rec["psnr"] - prev["psnr"]
++        eligible = prev["step"] >= after
++        print(
++            f"[val] step {step + 1}: PSNR gain {gain:+.3f} dB since step {prev['step']} "
++            f"(early stop: eligible={eligible}, min delta {cfg.early_stop_min_delta})"
++        )
++        if eligible and gain < cfg.early_stop_min_delta and step + 1 < cfg.max_steps:
++            self.save_snapshot(str(step), step)
++            print(f"[val] EARLY STOP at step {step + 1}")
++            return True
++        return False
+ 
+     @torch.no_grad()
+     def render_traj(self, step: int):

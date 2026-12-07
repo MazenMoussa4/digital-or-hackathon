@@ -1,3 +1,6 @@
 __pycache__/
 /synthetic_input/
 /synthetic_result/
+/data/
+/release/
+/ros_out/

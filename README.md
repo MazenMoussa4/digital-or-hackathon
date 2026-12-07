@@ -4,7 +4,33 @@
 
 Our team built a digital twin of an operating room at Research Campus STIMULATE in Magdeburg. The prototype combined a Gaussian splat for a navigable view, segmented 3D geometry for inspecting equipment, and a simulated cart for exploring routes through the room. [Hackathon overview](https://www.ga.ovgu.de/grs/en/News/Events%2Bin%2BMagdeburg/Hackathon%2B_%2BMedTech%2Band%2BMore-p-6347.html)
 
-[Open the interactive project showcase](https://mazenmoussa4.github.io/digital-or-hackathon/)
+[Browse the original Team Miras source code](scripts/) · [Open the project showcase](https://mazenmoussa4.github.io/digital-or-hackathon/)
+
+## The original hackathon code
+
+The source in [`scripts/`](scripts/) comes from [Team Miras's final submission](https://github.com/medtech-hck-stimulate-2026/challenge-03-miras/tree/6cb0e9b/scripts) and is published here with the team's permission. It covers photo preparation, COLMAP/GLOMAP camera registration, Gaussian splatting, point-cloud and mesh processing, segmentation, alignment, and ROS 2 simulation.
+
+| Stage | Entry points |
+| --- | --- |
+| Prepare images and estimate camera poses | [Mask generation](scripts/make_masks.py) · [COLMAP/GLOMAP scripts](scripts/portable/colmap/) |
+| Train Gaussian splats and reconstruct geometry | [Training wrappers](scripts/methods/) · [Depth fusion](scripts/demo_fuse.py) |
+| Segment and align the scene | [Open3D segmentation](scripts/seg_open3d.py) · [Table refinement](scripts/tools/refine_table.py) · [Alignment](scripts/tools/align.py) |
+| Explore the room and simulate the cart | [Studio viewer](scripts/web/studio.html) · [Occupancy map](scripts/tools/make_map.py) · [ROS 2 nodes and launch configuration](scripts/ros/) |
+
+### Run the original room viewer with generated geometry
+
+With Python 3.10+ and a browser, run these commands from a fresh clone. The generated room uses the team's primitive robot description, supplied in [`assets/robot/`](assets/robot/).
+
+```sh
+git clone https://github.com/MazenMoussa4/digital-or-hackathon.git
+cd digital-or-hackathon
+python -m pip install numpy
+python scripts/tools/make_mock.py
+python scripts/tools/align.py data/recon/scene_raw.ply release/tutorial --objects data/seg/objects_raw.json --robot assets/robot --table-length 2
+python -m http.server 8000 --bind 127.0.0.1
+```
+
+Open the [local room viewer](http://127.0.0.1:8000/scripts/web/studio.html?release=../../release/tutorial/). The viewer loads rendering libraries from a CDN. See the [original pipeline guide](scripts/README.md) for GPU training dependencies and cluster paths. For a new capture, supply your own images and metric calibration. The public release omits the original room data, its three calibration JSON files, the presentation, and the KUKA CAD meshes. The [upstream license notices](third-party/) apply to the bundled dependency patches.
 
 ## My contribution
 
@@ -57,4 +83,4 @@ The synthetic experiment uses ideal masks and depth from the generator. These sc
 
 ## Credits
 
-The Digital OR was a Team Miras project. This personal showcase describes my contribution and provides an independently generated example.
+Team Miras developed The Digital OR for the BEC Medical challenge at Research Campus STIMULATE. This portfolio presents the team project and describes my individual contribution above.

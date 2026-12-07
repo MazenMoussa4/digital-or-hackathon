@@ -1,0 +1,342 @@
+diff --git a/scene/__init__.py b/scene/__init__.py
+index cbd196d..2dd9f9c 100644
+--- a/scene/__init__.py
++++ b/scene/__init__.py
+@@ -41,7 +41,7 @@ class Scene:
+         self.test_cameras = {}
+ 
+         if os.path.exists(os.path.join(args.source_path, "sparse")):
+-            scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval)
++            scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval, model_path=args.model_path)
+         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
+             print("Found transforms_train.json file, assuming Blender data set!")
+             scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.eval)
+diff --git a/scene/dataset_readers.py b/scene/dataset_readers.py
+index 2a6f904..cb173e6 100644
+--- a/scene/dataset_readers.py
++++ b/scene/dataset_readers.py
+@@ -34,6 +34,7 @@ class CameraInfo(NamedTuple):
+     image_name: str
+     width: int
+     height: int
++    mask_path: str = None  # [medtech] optional per-image mask (255 = use)
+ 
+ class SceneInfo(NamedTuple):
+     point_cloud: BasicPointCloud
+@@ -65,7 +66,7 @@ def getNerfppNorm(cam_info):
+ 
+     return {"translate": translate, "radius": radius}
+ 
+-def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
++def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder, masks_folder=None):
+     cam_infos = []
+     for idx, key in enumerate(cam_extrinsics):
+         sys.stdout.write('\r')
+@@ -94,12 +95,23 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
+         else:
+             assert False, "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
+ 
+-        image_path = os.path.join(images_folder, os.path.basename(extr.name))
+-        image_name = os.path.basename(image_path).split(".")[0]
++        # [medtech] keep sub-folders of the COLMAP image name (images/<group>/<name>.<ext>); the image name is the
++        # relative path without extension, so equal file names in different groups stay distinct
++        image_name = os.path.splitext(extr.name)[0]
++        image_path = os.path.join(images_folder, extr.name)
++        if not os.path.exists(image_path):  # down-scaled folders may use another extension
++            for ext in (".png", ".jpg", ".JPG", ".jpeg"):
++                if os.path.exists(os.path.join(images_folder, image_name + ext)):
++                    image_path = os.path.join(images_folder, image_name + ext)
++                    break
+         image = Image.open(image_path)
++        mask_path = None
++        if masks_folder is not None and os.path.exists(os.path.join(masks_folder, image_name + ".png")):
++            mask_path = os.path.join(masks_folder, image_name + ".png")
+ 
+         cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, image=image,
+-                              image_path=image_path, image_name=image_name, width=width, height=height)
++                              image_path=image_path, image_name=image_name, width=width, height=height,
++                              mask_path=mask_path)
+         cam_infos.append(cam_info)
+     sys.stdout.write('\n')
+     return cam_infos
+@@ -129,7 +141,7 @@ def storePly(path, xyz, rgb):
+     ply_data = PlyData([vertex_element])
+     ply_data.write(path)
+ 
+-def readColmapSceneInfo(path, images, eval, llffhold=8):
++def readColmapSceneInfo(path, images, eval, llffhold=8, model_path=None):
+     try:
+         cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.bin")
+         cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.bin")
+@@ -142,22 +154,40 @@ def readColmapSceneInfo(path, images, eval, llffhold=8):
+         cam_intrinsics = read_intrinsics_text(cameras_intrinsic_file)
+ 
+     reading_dir = "images" if images == None else images
+-    cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir))
++    # [medtech] per-image masks live next to the images: images -> masks, images_4 -> masks_4
++    masks_folder = os.path.join(path, "masks" + reading_dir[len("images"):]) if reading_dir.startswith("images") else None
++    if masks_folder is not None and not os.path.isdir(masks_folder):
++        masks_folder = None
++    cam_infos_unsorted = readColmapCameras(cam_extrinsics=cam_extrinsics, cam_intrinsics=cam_intrinsics, images_folder=os.path.join(path, reading_dir), masks_folder=masks_folder)
+     cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)
+ 
+-    if eval:
++    test_txt = os.path.join(path, "sparse/0", "test.txt")
++    if eval and os.path.exists(test_txt):  # [medtech] shared held-out split takes precedence
++        with open(test_txt) as f:
++            test_names = {os.path.splitext(l.strip())[0] for l in f if l.strip()}
++        train_cam_infos = [c for c in cam_infos if c.image_name not in test_names]
++        test_cam_infos = [c for c in cam_infos if c.image_name in test_names]
++        missing = test_names - {c.image_name for c in cam_infos}
++        if missing:
++            print("[medtech] WARNING: {} names of test.txt are not in the COLMAP model, e.g. {}".format(len(missing), sorted(missing)[:3]))
++    elif eval:
+         train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]
+         test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]
+     else:
+         train_cam_infos = cam_infos
+         test_cam_infos = []
+ 
++    print("[medtech] split: {} train / {} test cameras, {} with mask (masks folder: {})".format(
++        len(train_cam_infos), len(test_cam_infos), sum(c.mask_path is not None for c in cam_infos), masks_folder))
+     nerf_normalization = getNerfppNorm(train_cam_infos)
+ 
+     ply_path = os.path.join(path, "sparse/0/points3D.ply")
++    ply_in_model_path = not os.path.exists(ply_path) and model_path is not None
++    if ply_in_model_path:
++        ply_path = os.path.join(model_path, "points3D_init.ply")  # [medtech] never write into the (read-only) dataset
+     bin_path = os.path.join(path, "sparse/0/points3D.bin")
+     txt_path = os.path.join(path, "sparse/0/points3D.txt")
+-    if not os.path.exists(ply_path):
++    if ply_in_model_path or not os.path.exists(ply_path):
+         print("Converting point3d.bin to .ply, will happen only the first time you open the scene.")
+         try:
+             xyz, rgb, _ = read_points3D_binary(bin_path)
+diff --git a/train.py b/train.py
+index 26631b8..d941a92 100644
+--- a/train.py
++++ b/train.py
+@@ -10,6 +10,8 @@
+ #
+ 
+ import os
++import json
++import time
+ import torch
+ from random import randint
+ from utils.loss_utils import l1_loss, ssim
+@@ -28,8 +30,12 @@ try:
+ except ImportError:
+     TENSORBOARD_FOUND = False
+ 
+-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint):
++LPIPS_FN = None
++T_START = time.time()  # [medtech] elapsed_s in train_metrics.json counts from process start (includes image loading)
++
++def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, early_stop_min_delta=-1.0, early_stop_after=-1):
+     first_iter = 0
++    val_history = []  # [medtech] one record per evaluation of the test (validation) cameras
+     tb_writer = prepare_output_and_logger(dataset)
+     gaussians = GaussianModel(dataset.sh_degree)
+     scene = Scene(dataset, gaussians)
+@@ -70,6 +76,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+         
+         gt_image = viewpoint_cam.original_image.cuda()
++        loss_mask = viewpoint_cam.gt_alpha_mask  # [medtech] masked pixels (mask 0) are excluded from all losses
++        if loss_mask is not None:
++            loss_mask = loss_mask.cuda().float()
++            image = image * loss_mask
++            gt_image = gt_image * loss_mask
+         Ll1 = l1_loss(image, gt_image)
+         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+         
+@@ -81,6 +92,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+         rend_normal  = render_pkg['rend_normal']
+         surf_normal = render_pkg['surf_normal']
+         normal_error = (1 - (rend_normal * surf_normal).sum(dim=0))[None]
++        if loss_mask is not None:
++            normal_error = normal_error * loss_mask
++            rend_dist = rend_dist * loss_mask
+         normal_loss = lambda_normal * (normal_error).mean()
+         dist_loss = lambda_dist * (rend_dist).mean()
+ 
+@@ -116,7 +130,34 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 tb_writer.add_scalar('train_loss_patches/dist_loss', ema_dist_for_log, iteration)
+                 tb_writer.add_scalar('train_loss_patches/normal_loss', ema_normal_for_log, iteration)
+ 
+-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
++            val = training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
++            if val is not None:
++                # [medtech] metrics history, best checkpoint (the state that was just evaluated), early stopping
++                val.update(step=iteration, elapsed_s=time.time() - T_START)
++                is_best = all(val["psnr"] > v["psnr"] for v in val_history)
++                val_history.append(val)
++                with open(os.path.join(scene.model_path, "train_metrics.json"), "w") as f:
++                    json.dump(val_history, f, indent=1)
++                if is_best:
++                    best_dir = os.path.join(scene.model_path, "best")
++                    gaussians.save_ply(os.path.join(best_dir, "point_cloud.ply"))
++                    torch.save((gaussians.capture(), iteration), os.path.join(best_dir, "chkpnt.pth"))
++                    with open(os.path.join(best_dir, "iteration.txt"), "w") as f:
++                        f.write(str(iteration))
++                    print("[val] iteration {}: best PSNR so far ({:.3f}), saved best/".format(iteration, val["psnr"]))
++                if early_stop_min_delta >= 0 and len(val_history) >= 2:
++                    after = early_stop_after if early_stop_after >= 0 else opt.densify_until_iter
++                    prev = val_history[-2]
++                    gain = val["psnr"] - prev["psnr"]
++                    eligible = prev["step"] >= after
++                    print("[val] iteration {}: PSNR gain {:+.3f} dB since iteration {} (early stop: eligible={}, min delta {})".format(
++                        iteration, gain, prev["step"], eligible, early_stop_min_delta))
++                    if eligible and gain < early_stop_min_delta and iteration < opt.iterations:
++                        print("[val] EARLY STOP at iteration {}".format(iteration))
++                        scene.save(iteration)
++                        torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
++                        progress_bar.close()
++                        break
+             if (iteration in saving_iterations):
+                 print("\n[ITER {}] Saving Gaussians".format(iteration))
+                 scene.save(iteration)
+@@ -198,6 +239,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+         tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+ 
+     # Report test and samples of training set
++    val_record = None
+     if iteration in testing_iterations:
+         torch.cuda.empty_cache()
+         validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, 
+@@ -207,10 +249,20 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+             if config['cameras'] and len(config['cameras']) > 0:
+                 l1_test = 0.0
+                 psnr_test = 0.0
++                ssim_test = 0.0
++                lpips_test = 0.0
++                global LPIPS_FN  # [medtech] SSIM/LPIPS(VGG) on the full test set, same functions as metrics.py
++                if LPIPS_FN is None:
++                    from lpipsPyTorch.modules.lpips import LPIPS
++                    LPIPS_FN = LPIPS('vgg', '0.1').to("cuda")
+                 for idx, viewpoint in enumerate(config['cameras']):
+                     render_pkg = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+                     image = torch.clamp(render_pkg["render"], 0.0, 1.0).to("cuda")
+                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
++                    if viewpoint.gt_alpha_mask is not None:  # [medtech] masked pixels are black in both images
++                        eval_mask = viewpoint.gt_alpha_mask.to("cuda").float()
++                        image = image * eval_mask
++                        gt_image = gt_image * eval_mask
+                     if tb_writer and (idx < 5):
+                         from utils.general_utils import colormap
+                         depth = render_pkg["surf_depth"]
+@@ -239,15 +291,26 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+ 
+                     l1_test += l1_loss(image, gt_image).mean().double()
+                     psnr_test += psnr(image, gt_image).mean().double()
++                    ssim_test += ssim(image[None], gt_image[None]).double()
++                    lpips_test += LPIPS_FN(image[None], gt_image[None]).mean().double()
+ 
+                 psnr_test /= len(config['cameras'])
+                 l1_test /= len(config['cameras'])
++                ssim_test /= len(config['cameras'])
++                lpips_test /= len(config['cameras'])
++                print("\n[ITER {}] Evaluating {}: SSIM {} LPIPS {} ({} views, {} Gaussians)".format(iteration, config['name'], ssim_test, lpips_test, len(config['cameras']), scene.gaussians.get_xyz.shape[0]))
++                with open(os.path.join(scene.model_path, "eval_log.jsonl"), "a") as f:
++                    f.write(json.dumps(dict(iteration=iteration, split=config['name'], n_views=len(config['cameras']), l1=float(l1_test), psnr=float(psnr_test),
++                                            ssim=float(ssim_test), lpips_vgg=float(lpips_test), n_gaussians=int(scene.gaussians.get_xyz.shape[0]))) + "\n")
+                 print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
++                if config['name'] == 'test':
++                    val_record = dict(psnr=float(psnr_test), ssim=float(ssim_test), lpips=float(lpips_test), num_gaussians=int(scene.gaussians.get_xyz.shape[0]))
+                 if tb_writer:
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+ 
+         torch.cuda.empty_cache()
++    return val_record
+ 
+ if __name__ == "__main__":
+     # Set up command line argument parser
+@@ -263,6 +326,10 @@ if __name__ == "__main__":
+     parser.add_argument("--quiet", action="store_true")
+     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--start_checkpoint", type=str, default = None)
++    # [medtech] early stopping on validation PSNR: stop when the gain over the previous evaluation is below the delta (dB)
++    # and both evaluations lie at or after --early_stop_after (default: densify_until_iter). Negative delta = off.
++    parser.add_argument("--early_stop_min_delta", type=float, default=-1.0)
++    parser.add_argument("--early_stop_after", type=int, default=-1)
+     args = parser.parse_args(sys.argv[1:])
+     args.save_iterations.append(args.iterations)
+     
+@@ -274,7 +341,8 @@ if __name__ == "__main__":
+     # Start GUI server, configure and run training
+     network_gui.init(args.ip, args.port)
+     torch.autograd.set_detect_anomaly(args.detect_anomaly)
+-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint)
++    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint,
++             early_stop_min_delta=args.early_stop_min_delta, early_stop_after=args.early_stop_after)
+ 
+     # All done
+     print("\nTraining complete.")
+diff --git a/utils/camera_utils.py b/utils/camera_utils.py
+index 0af952a..0ab55c2 100644
+--- a/utils/camera_utils.py
++++ b/utils/camera_utils.py
+@@ -16,7 +16,7 @@ from utils.graphics_utils import fov2focal
+ 
+ WARNED = False
+ 
+-def loadCam(args, id, cam_info, resolution_scale):
++def loadCam(args, id, cam_info, resolution_scale, build=True):
+     orig_w, orig_h = cam_info.image.size
+ 
+     if args.resolution in [1, 2, 4, 8]:
+@@ -48,14 +48,37 @@ def loadCam(args, id, cam_info, resolution_scale):
+         loaded_mask = None
+         gt_image = resized_image_rgb
+ 
+-    return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T, 
+-                  FoVx=cam_info.FovX, FoVy=cam_info.FovY, 
++    if getattr(cam_info, "mask_path", None):  # [medtech] per-image binary mask, 255 = use; stored as bool [1,H,W]
++        import torch
++        from PIL import Image
++        mask_pil = Image.open(cam_info.mask_path).convert("L").resize(resolution, Image.NEAREST)
++        loaded_mask = torch.from_numpy(np.array(mask_pil) > 127).unsqueeze(0)
++
++    kwargs = dict(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T,
++                  FoVx=cam_info.FovX, FoVy=cam_info.FovY,
+                   image=gt_image, gt_alpha_mask=loaded_mask,
+                   image_name=cam_info.image_name, uid=id, data_device=args.data_device)
++    if not build:  # [medtech] CPU-only part, safe to run in a worker thread
++        return kwargs
++    return Camera(**kwargs)
+ 
+ def cameraList_from_camInfos(cam_infos, resolution_scale, args):
+     camera_list = []
+ 
++    # [medtech] read and decode the images in parallel threads (CPU work only: file reading, PNG decoding, tensor
++    # conversion); the Camera objects, which use CUDA, are built in the main thread.
++    # GS2D_LOAD_THREADS=1 gives the original sequential behaviour
++    import os
++    n_threads = int(os.environ.get("GS2D_LOAD_THREADS", "8"))
++    if n_threads > 1 and len(cam_infos) > 1:
++        from concurrent.futures import ThreadPoolExecutor
++        global WARNED
++        WARNED = True  # the notice below is not thread-safe to print; resolution handling is unchanged
++        with ThreadPoolExecutor(max_workers=n_threads) as ex:
++            for kwargs in ex.map(lambda t: loadCam(args, t[0], t[1], resolution_scale, build=False), enumerate(cam_infos)):
++                camera_list.append(Camera(**kwargs))
++        return camera_list
++
+     for id, c in enumerate(cam_infos):
+         camera_list.append(loadCam(args, id, c, resolution_scale))
+ 
+diff --git a/utils/mesh_utils.py b/utils/mesh_utils.py
+index 3d55318..83fa8dc 100644
+--- a/utils/mesh_utils.py
++++ b/utils/mesh_utils.py
+@@ -185,7 +185,7 @@ class GaussianExtractor(object):
+             
+             # if we have mask provided, use it
+             if mask_backgrond and (self.viewpoint_stack[i].gt_alpha_mask is not None):
+-                depth[(self.viewpoint_stack[i].gt_alpha_mask < 0.5)] = 0
++                depth[(self.viewpoint_stack[i].gt_alpha_mask.to(depth.device).float() < 0.5)] = 0  # [medtech] device/bool-safe
+ 
+             # make open3d rgbd
+             rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(

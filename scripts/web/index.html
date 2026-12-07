@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OR Twin Viewer</title>
+<!--
+  Reference viewer for the I5 release bundle + I6 live ROS topics. Not the product UI: a known-good
+  baseline the web devs can diff against. Serve the repo root and open /scripts/web/:
+      py -m http.server 8000          (in the repo root)
+      http://localhost:8000/scripts/web/?release=../../release/v_or_cart2/&ws=ws://localhost:9090
+-->
+<style>
+  :root { --bg: #16181c; --panel: rgba(22, 24, 28, 0.86); --text: #e8eaed; --muted: #9aa0a6; --ok: #34a853; --bad: #ea4335; --accent: #4f9cf9; }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) { --bg: #f1f3f4; --panel: rgba(255, 255, 255, 0.9); --text: #202124; --muted: #5f6368; }
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 12px; left: 12px; max-width: min(340px, calc(100vw - 24px)); background: var(--panel);
+         border-radius: 8px; padding: 10px 12px; backdrop-filter: blur(6px); box-shadow: 0 2px 12px rgba(0,0,0,.25); }
+  #hud h1 { font-size: 14px; margin: 0 0 6px; }
+  #hud .row { display: flex; gap: 6px; align-items: center; margin: 2px 0; }
+  #hud .muted { color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); flex: none; }
+  .dot.on { background: var(--ok); }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--muted); border-radius: 3px; padding: 0 3px; }
+  .label { font: 600 11px/1.2 system-ui, sans-serif; color: #fff; padding: 2px 6px; border-radius: 4px;
+           background: rgba(0, 0, 0, 0.55); white-space: nowrap; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>OR Twin Viewer</h1>
+  <div class="row"><span id="splatDot" class="dot"></span><span id="splatTxt">splat: loading…</span></div>
+  <div class="row"><span id="rosDot" class="dot"></span><span id="rosTxt">ROS: connecting…</span></div>
+  <div class="row muted" id="poseTxt">pose: –</div>
+  <div class="row muted" id="distTxt"></div>
+  <div class="row muted" id="objTxt"></div>
+  <div class="muted" style="margin-top:6px">
+    <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> drive · <kbd>Shift</kbd>+click floor = Nav2 goal · drag = orbit · <kbd>B</kbd> boxes/labels
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/roslib@1.4.1/build/roslib.min.js"></script>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js",
+    "urdf-loader": "https://cdn.jsdelivr.net/npm/urdf-loader@0.13.1/src/URDFLoader.js"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
+import URDFLoader from "urdf-loader";
+import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
+
+const params = new URLSearchParams(location.search);
+const RELEASE = (params.get("release") || "../../release/v_semi2/").replace(/\/?$/, "/");
+const WS = params.get("ws") || `ws://${location.hostname || "localhost"}:9090`;
+const $ = (id) => document.getElementById(id);
+
+// --- three.js scene. Everything inside `world` is in ROS coordinates (Z up, meters, I0);
+// the one fixed -90 deg X rotation maps it to three.js Y-up, here and nowhere else.
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+const labels = new CSS2DRenderer();
+labels.setSize(innerWidth, innerHeight);
+Object.assign(labels.domElement.style, { position: "fixed", top: "0", left: "0", pointerEvents: "none" });
+document.body.appendChild(labels.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(getComputedStyle(document.documentElement).getPropertyValue("--bg").trim());
+scene.add(new SparkRenderer({ renderer }));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5); sun.position.set(3, 6, 4); scene.add(sun);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.02, 200);
+const controls = new OrbitControls(camera, renderer.domElement);
+const world = new THREE.Group();
+world.rotation.x = -Math.PI / 2;
+scene.add(world);
+
+const scene_json = await (await fetch(RELEASE + "scene.json")).json();
+
+// splat
+const splat = new SplatMesh({ url: RELEASE + scene_json.splat });
+world.add(splat);
+splat.initialized.then(() => { $("splatDot").classList.add("on"); $("splatTxt").textContent = `splat: ${scene_json.splat}`; })
+  .catch((e) => { $("splatTxt").textContent = `splat failed: ${e}`; });
+
+// robot: base group carries the pose (from scene.json, then /robot_pose), URDF carries the joints
+const base = new THREE.Group();
+world.add(base);
+const setPose = (x, y, yaw) => { base.position.set(x, y, 0); base.rotation.set(0, 0, yaw); };
+const [rx, ry] = scene_json.robot.position;
+setPose(rx, ry, THREE.MathUtils.degToRad(scene_json.robot.yaw_deg));
+let robot = null;
+new URDFLoader().load(RELEASE + scene_json.robot.urdf, (r) => {
+  robot = r;
+  for (const [name, v] of Object.entries(scene_json.robot.joints || {})) robot.setJointValue(name, v);
+  base.add(robot);
+});
+const target = new THREE.Vector3();
+const focusRobot = () => { base.getWorldPosition(target); controls.target.copy(target); camera.position.copy(target).add(new THREE.Vector3(1.6, 1.8, 1.6)); };
+focusRobot();
+
+// segmented objects from the release (expert delivery): labelled ones as colored boxes + names,
+// unlabelled segments as faint grey wireframes. B toggles them.
+const PALETTE = [0xf2408c, 0x408cf2, 0xf2a626, 0x4dcc73, 0xa666e6, 0x26ccd9, 0xe6d933];
+const objectsLayer = new THREE.Group();
+world.add(objectsLayer);
+const label = (text, color) => {
+  const el = document.createElement("div"); el.className = "label"; el.textContent = text;
+  el.style.borderLeft = `3px solid #${color.toString(16).padStart(6, "0")}`; return new CSS2DObject(el);
+};
+if (scene_json.objects) {
+  const objs = await (await fetch(RELEASE + scene_json.objects)).json();
+  let k = 0;
+  for (const o of objs.filter((o) => o.cls && o.cls !== "robot")) {
+    const named = o.cls !== "other_segment", color = named ? PALETTE[k++ % PALETTE.length] : 0x999999;
+    const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(...o.size)),
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: named ? 0.95 : 0.18 }));
+    box.position.set(...o.center); box.rotation.z = THREE.MathUtils.degToRad(o.yaw_deg);
+    objectsLayer.add(box);
+    if (named) {
+      const l = label(o.label.replaceAll("_", " "), color);
+      l.position.set(o.center[0], o.center[1], o.center[2] + o.size[2] / 2 + 0.12);
+      objectsLayer.add(l);
+    }
+  }
+}
+addEventListener("keydown", (e) => { if (e.key.toLowerCase() === "b") objectsLayer.visible = !objectsLayer.visible; });
+
+// --- live ROS (I6). Everything optional: the page works offline with just the release.
+const ros = new ROSLIB.Ros({ url: WS });
+ros.on("connection", () => { $("rosDot").classList.add("on"); $("rosTxt").textContent = `ROS: ${WS}`; });
+// Retry forever, so the page can be opened before ROS starts or survive a relaunch;
+// roslib 1.4 re-sends subscribe/advertise on the next connection by itself.
+ros.on("close", () => {
+  $("rosDot").classList.remove("on"); $("rosTxt").textContent = `ROS: offline, retrying (${WS})`;
+  setTimeout(() => ros.connect(WS), 2000);
+});
+ros.on("error", () => {});
+const topic = (name, type) => new ROSLIB.Topic({ ros, name, messageType: type });
+
+topic("/robot_pose", "geometry_msgs/PoseStamped").subscribe((m) => {
+  const q = m.pose.orientation, yaw = Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+  setPose(m.pose.position.x, m.pose.position.y, yaw);
+  $("poseTxt").textContent = `pose: x ${m.pose.position.x.toFixed(2)}  y ${m.pose.position.y.toFixed(2)}  yaw ${THREE.MathUtils.radToDeg(yaw).toFixed(0)}°`;
+});
+topic("/joint_states", "sensor_msgs/JointState").subscribe((m) => {
+  if (robot) m.name.forEach((n, i) => robot.setJointValue(n, m.position[i]));
+});
+
+const planLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x4f9cf9 }));
+world.add(planLine);
+topic("/plan", "nav_msgs/Path").subscribe((m) => {
+  planLine.geometry.setFromPoints(m.poses.map((p) => new THREE.Vector3(p.pose.position.x, p.pose.position.y, 0.03)));
+});
+
+// closest-surface arrows from cart_sim (markers live in scan_link = base + 0.4 m)
+const arrows = { 0: new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 1, 0xff4444, 0.12, 0.08),
+                 2: new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 1, 0x44ff44, 0.12, 0.08) };
+for (const a of Object.values(arrows)) { a.position.z = 0.4; a.visible = false; base.add(a); }
+topic("/closest_surface", "visualization_msgs/MarkerArray").subscribe((m) => {
+  const txt = [];
+  for (const mk of m.markers) {
+    if (mk.type === 9 /* TEXT_VIEW_FACING */ && mk.action === 0) txt.push(mk.text);
+    const a = arrows[mk.id];
+    if (!a) continue;
+    a.visible = mk.action === 0 && mk.points.length === 2;
+    if (!a.visible) continue;
+    const end = new THREE.Vector3(mk.points[1].x, mk.points[1].y, 0);
+    a.setDirection(end.clone().normalize()); a.setLength(end.length(), 0.12, 0.08);
+  }
+  $("distTxt").textContent = txt.length ? `closest: ${txt.join(" · ")}` : "";
+});
+
+// live distances from the cart to the operating table and the nearest labelled object (cart_sim /object_distances)
+const distLines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x33d9ff }));
+world.add(distLines);
+topic("/object_distances", "visualization_msgs/MarkerArray").subscribe((m) => {
+  const pts = [], txt = [];
+  for (const mk of m.markers) {
+    if (mk.type === 5 /* LINE_LIST */) mk.points.forEach((p) => pts.push(new THREE.Vector3(p.x, p.y, p.z)));
+    if (mk.type === 9 /* TEXT_VIEW_FACING */) txt.push(mk.text);
+  }
+  distLines.geometry.setFromPoints(pts);
+  $("objTxt").textContent = txt.length ? `to: ${txt.join(" · ")}` : "";
+});
+
+// Shift+click on the floor -> Nav2 goal (bt_navigator listens on /goal_pose)
+const goalPub = topic("/goal_pose", "geometry_msgs/PoseStamped");
+const ray = new THREE.Raycaster(), floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+const goalMarker = new THREE.Mesh(new THREE.RingGeometry(0.15, 0.22, 32), new THREE.MeshBasicMaterial({ color: 0x4f9cf9, side: THREE.DoubleSide }));
+goalMarker.visible = false; world.add(goalMarker);
+renderer.domElement.addEventListener("pointerdown", (e) => {
+  if (!e.shiftKey) return;
+  ray.setFromCamera(new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1), camera);
+  if (!ray.ray.intersectPlane(floor, hit)) return;
+  const p = world.worldToLocal(hit.clone());  // three.js -> ROS world frame
+  goalMarker.position.set(p.x, p.y, 0.02); goalMarker.visible = true;
+  goalPub.publish({ header: { frame_id: "world" }, pose: { position: { x: p.x, y: p.y, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } } });
+});
+
+// WASD teleop -> /cmd_vel_teleop at 10 Hz while keys are held (overrides Nav2; cart_sim stops 0.6 s after the last message)
+const cmdPub = topic("/cmd_vel_teleop", "geometry_msgs/Twist"), keys = new Set();
+addEventListener("keydown", (e) => keys.add(e.key.toLowerCase()));
+addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+setInterval(() => {
+  const vx = (keys.has("w") - keys.has("s")) * 0.4, wz = (keys.has("a") - keys.has("d")) * 0.8;
+  if (vx || wz) cmdPub.publish({ linear: { x: vx, y: 0, z: 0 }, angular: { x: 0, y: 0, z: wz } });
+}, 100);
+
+addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); labels.setSize(innerWidth, innerHeight); });
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); labels.render(scene, camera); });
+</script>
+</body>
+</html>

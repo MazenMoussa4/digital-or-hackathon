@@ -1,0 +1,428 @@
+--- a/train.py	2026-12-05 10:07:39.538267503 +0100
++++ b/train.py	2026-12-05 10:09:07.074415168 +0100
+@@ -18,6 +18,7 @@
+ from scene import Scene, GaussianModel
+ from utils.general_utils import safe_state, get_expon_lr_func
+ import uuid
++import json, time, shutil
+ from tqdm import tqdm
+ from utils.image_utils import psnr
+ from argparse import ArgumentParser, Namespace
+@@ -40,7 +41,39 @@
+ except:
+     SPARSE_ADAM_AVAILABLE = False
+ 
+-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
++def save_ply_copy(scene, iteration, ply_dir):
++    # [gs3d_depth] also expose the PLY of this iteration as <ply_dir>/model_<iteration>.ply (hard link, else copy)
++    if not ply_dir:
++        return
++    src = os.path.join(scene.model_path, "point_cloud/iteration_{}".format(iteration), "point_cloud.ply")
++    dst = os.path.join(ply_dir, "model_{}.ply".format(iteration))
++    os.makedirs(ply_dir, exist_ok=True)
++    if os.path.exists(dst):
++        os.remove(dst)
++    try:
++        os.link(src, dst)
++    except OSError:
++        shutil.copyfile(src, dst)
++    print("[gs3d_depth] PLY of iteration {} -> {}".format(iteration, dst), flush=True)
++
++@torch.no_grad()
++def evaluate_holdout(scene, pipe, background, separate_sh):
++    # [gs3d_depth] held-out validation views, rendered WITHOUT exposure compensation (as a viewer shows the PLY);
++    # PSNR over the valid (mask = 255) pixels, SSIM on the masked images
++    ps, ss = [], []
++    for cam in scene.getTestCameras():
++        img = torch.clamp(render(cam, scene.gaussians, pipe, background, 1.0, separate_sh, None, False)["render"], 0.0, 1.0)
++        gt = cam.original_image
++        m = cam.alpha_mask
++        if m is None:
++            m = torch.ones_like(gt[:1])
++        img, gt = img * m, gt * m
++        mse = ((img - gt) ** 2).sum() / (m.sum() * 3).clamp_min(1)
++        ps.append((-10.0 * torch.log10(mse.clamp_min(1e-10))).item())
++        ss.append(fused_ssim(img.unsqueeze(0), gt.unsqueeze(0), train=False).item() if FUSED_SSIM_AVAILABLE else ssim(img, gt).item())
++    return float(sum(ps) / max(len(ps), 1)), float(sum(ss) / max(len(ss), 1)), len(ps)
++
++def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, es=None):
+ 
+     if not SPARSE_ADAM_AVAILABLE and opt.optimizer_type == "sparse_adam":
+         sys.exit(f"Trying to use sparse adam but it is not installed, please install the correct rasterizer using pip install [3dgs_accel].")
+@@ -68,7 +101,14 @@
+     ema_loss_for_log = 0.0
+     ema_Ll1depth_for_log = 0.0
+ 
+-    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
++    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress", disable=True)
++    # [gs3d_depth] progress log, held-out evaluation, best checkpoint, early stopping
++    t_start = time.time(); t_win = t_start; it_win = first_iter
++    metrics = []; best_psnr = -1.0; best_iter = None; ref_psnr = -1.0; stall = 0
++    best_dir = os.path.join(scene.model_path, "point_cloud", "best")
++    print("[gs3d_depth] {} training views, {} held-out views, extent {:.3f}, {} initial Gaussians, train_test_exp={}, depth={}".format(
++        len(scene.getTrainCameras()), len(scene.getTestCameras()), scene.cameras_extent, gaussians.get_xyz.shape[0],
++        dataset.train_test_exp, bool(dataset.depths)), flush=True)
+     first_iter += 1
+     for iteration in range(first_iter, opt.iterations + 1):
+         if network_gui.conn == None:
+@@ -111,12 +151,13 @@
+         render_pkg = render(viewpoint_cam, gaussians, pipe, bg, use_trained_exp=dataset.train_test_exp, separate_sh=SPARSE_ADAM_AVAILABLE)
+         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+ 
+-        if viewpoint_cam.alpha_mask is not None:
+-            alpha_mask = viewpoint_cam.alpha_mask.cuda()
+-            image *= alpha_mask
+-
+         # Loss
+-        gt_image = viewpoint_cam.original_image.cuda()
++        gt_image = viewpoint_cam.original_image
++        alpha_mask = viewpoint_cam.alpha_mask
++        if alpha_mask is not None:
++            # [gs3d_depth] invalid pixels (mask = 0) are removed from both images
++            image = image * alpha_mask
++            gt_image = gt_image * alpha_mask
+         Ll1 = l1_loss(image, gt_image)
+         if FUSED_SSIM_AVAILABLE:
+             ssim_value = fused_ssim(image.unsqueeze(0), gt_image.unsqueeze(0))
+@@ -129,8 +170,8 @@
+         Ll1depth_pure = 0.0
+         if depth_l1_weight(iteration) > 0 and viewpoint_cam.depth_reliable:
+             invDepth = render_pkg["depth"]
+-            mono_invdepth = viewpoint_cam.invdepthmap.cuda()
+-            depth_mask = viewpoint_cam.depth_mask.cuda()
++            mono_invdepth = viewpoint_cam.invdepthmap
++            depth_mask = viewpoint_cam.depth_mask  # [gs3d_depth] 0 where the prior has no value (inverse depth 0) or mask = 0
+ 
+             Ll1depth_pure = torch.abs((invDepth  - mono_invdepth) * depth_mask).mean()
+             Ll1depth = depth_l1_weight(iteration) * Ll1depth_pure 
+@@ -155,10 +196,47 @@
+                 progress_bar.close()
+ 
+             # Log and save
+-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background, 1., SPARSE_ADAM_AVAILABLE, None, dataset.train_test_exp), dataset.train_test_exp)
+-            if (iteration in saving_iterations):
++            if iteration in (1, 100, 250) or iteration % 500 == 0:
++                now = time.time()
++                print("[gs3d_depth] iter {:6d}/{}  {:.2f} it/s  loss {:.4f}  depth {:.5f} (w {:.3f})  gaussians {}  gpu_mem {:.1f} GB  elapsed {:.0f} s".format(
++                    iteration, opt.iterations, (iteration - it_win) / max(now - t_win, 1e-6), ema_loss_for_log, ema_Ll1depth_for_log,
++                    depth_l1_weight(iteration), gaussians.get_xyz.shape[0], torch.cuda.max_memory_allocated() / 2**30, now - t_start), flush=True)
++                t_win, it_win = now, iteration
++            if tb_writer:
++                tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
++            stop_now = False
++            if iteration in testing_iterations:
++                torch.cuda.empty_cache()
++                t_ev = time.time()
++                psnr_v, ssim_v, n_v = evaluate_holdout(scene, pipe, background, SPARSE_ADAM_AVAILABLE)
++                metrics.append({"step": iteration, "psnr": psnr_v, "ssim": ssim_v, "elapsed_s": round(time.time() - t_start, 1),
++                                "num_gaussians": int(gaussians.get_xyz.shape[0])})
++                improved = psnr_v > best_psnr
++                if improved:
++                    best_psnr, best_iter = psnr_v, iteration
++                    gaussians.save_ply(os.path.join(best_dir, "point_cloud.ply"))
++                    with open(os.path.join(scene.model_path, "best_iteration.txt"), "w") as f:
++                        f.write("{}\n".format(iteration))
++                if psnr_v > ref_psnr + es["delta"]:
++                    ref_psnr, stall = psnr_v, 0
++                else:
++                    stall += 1
++                with open(os.path.join(scene.model_path, "train_metrics.json"), "w") as f:
++                    json.dump(metrics, f, indent=1)
++                print("[gs3d_depth] EVAL iter {}: held-out PSNR {:.3f} SSIM {:.4f} on {} views ({:.0f} s){}; best {:.3f} @ {}; no-gain evals {}".format(
++                    iteration, psnr_v, ssim_v, n_v, time.time() - t_ev, "  NEW BEST, saved" if improved else "", best_psnr, best_iter, stall), flush=True)
++                if es["delta"] > 0 and iteration >= es["after"] and stall >= es["patience"] and iteration < opt.iterations:
++                    print("[gs3d_depth] EARLY STOP at iter {}: no gain > {} dB in the last {} evaluations".format(iteration, es["delta"], stall), flush=True)
++                    stop_now = True
++                torch.cuda.empty_cache()
++            if (iteration in saving_iterations) or stop_now:
+                 print("\n[ITER {}] Saving Gaussians".format(iteration))
+                 scene.save(iteration)
++                save_ply_copy(scene, iteration, es["ply_dir"])
++            if stop_now:
++                with open(os.path.join(scene.model_path, "early_stop.txt"), "w") as f:
++                    f.write("{}\n".format(iteration))
++                break
+ 
+             # Densification
+             if iteration < opt.densify_until_iter:
+@@ -267,6 +345,10 @@
+     parser.add_argument('--disable_viewer', action='store_true', default=False)
+     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--start_checkpoint", type=str, default = None)
++    parser.add_argument("--early_stop_delta", type=float, default=0.05, help="[gs3d_depth] min held-out PSNR gain (dB); 0 = off")
++    parser.add_argument("--early_stop_patience", type=int, default=2, help="[gs3d_depth] evaluations without such a gain")
++    parser.add_argument("--early_stop_after", type=int, default=-1, help="[gs3d_depth] earliest stop iteration (-1 = densify_until_iter)")
++    parser.add_argument("--ply_dir", type=str, default="", help="[gs3d_depth] also write <ply_dir>/model_<iter>.ply")
+     args = parser.parse_args(sys.argv[1:])
+     args.save_iterations.append(args.iterations)
+     
+@@ -279,7 +361,9 @@
+     if not args.disable_viewer:
+         network_gui.init(args.ip, args.port)
+     torch.autograd.set_detect_anomaly(args.detect_anomaly)
+-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
++    es = {"delta": args.early_stop_delta, "patience": args.early_stop_patience,
++          "after": args.early_stop_after if args.early_stop_after >= 0 else args.densify_until_iter, "ply_dir": args.ply_dir}
++    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, es)
+ 
+     # All done
+     print("\nTraining complete.")
+--- a/scene/cameras.py	2026-12-05 10:07:39.534267496 +0100
++++ b/scene/cameras.py	2026-12-05 10:08:20.538336611 +0100
+@@ -15,12 +15,16 @@
+ from utils.graphics_utils import getWorld2View2, getProjectionMatrix
+ from utils.general_utils import PILtoTorch
+ import cv2
++from PIL import Image
+ 
+ class Camera(nn.Module):
++    # [gs3d_depth] memory-lean variant: the image is kept as uint8, the optional validity mask as bool and the inverse depth
++    # prior as float16 on data_device (upstream keeps float32 copies, ~100 GB for 2,200 images at 2 MP). original_image,
++    # alpha_mask and depth_mask are produced on the GPU on access. Pixels with an inverse depth <= 0 carry no depth prior.
+     def __init__(self, resolution, colmap_id, R, T, FoVx, FoVy, depth_params, image, invdepthmap,
+                  image_name, uid,
+                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda",
+-                 train_test_exp = False, is_test_dataset = False, is_test_view = False
++                 train_test_exp = False, is_test_dataset = False, is_test_view = False, mask=None
+                  ):
+         super(Camera, self).__init__()
+ 
+@@ -39,43 +43,42 @@
+             print(f"[Warning] Custom device {data_device} failed, fallback to default cuda device" )
+             self.data_device = torch.device("cuda")
+ 
+-        resized_image_rgb = PILtoTorch(image, resolution)
+-        gt_image = resized_image_rgb[:3, ...]
+-        self.alpha_mask = None
+-        if resized_image_rgb.shape[0] == 4:
+-            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.data_device)
+-        else: 
+-            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.data_device))
+-
+-        if train_test_exp and is_test_view:
+-            if is_test_dataset:
+-                self.alpha_mask[..., :self.alpha_mask.shape[-1] // 2] = 0
+-            else:
+-                self.alpha_mask[..., self.alpha_mask.shape[-1] // 2:] = 0
+-
+-        self.original_image = gt_image.clamp(0.0, 1.0).to(self.data_device)
+-        self.image_width = self.original_image.shape[2]
+-        self.image_height = self.original_image.shape[1]
++        if image.size != tuple(resolution):
++            image = image.resize(resolution, Image.BICUBIC)
++        arr = np.asarray(image)
++        if arr.ndim == 2:
++            arr = np.repeat(arr[..., None], 3, axis=2)
++        valid = None
++        if arr.shape[2] == 4:
++            valid = arr[..., 3] > 127
++        if mask is not None:
++            if mask.shape[:2] != arr.shape[:2]:
++                mask = cv2.resize(mask.astype(np.uint8), (arr.shape[1], arr.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
++            valid = mask if valid is None else (valid & mask)
++        self.image_u8 = torch.from_numpy(np.ascontiguousarray(arr[..., :3].transpose(2, 0, 1))).to(self.data_device)
++        self.valid_mask = None if (valid is None or valid.all()) else torch.from_numpy(np.ascontiguousarray(valid[None])).to(self.data_device)
++        self.image_width = self.image_u8.shape[2]
++        self.image_height = self.image_u8.shape[1]
+ 
+-        self.invdepthmap = None
++        self.invdepth16 = None
+         self.depth_reliable = False
+         if invdepthmap is not None:
+-            self.depth_mask = torch.ones_like(self.alpha_mask)
+-            self.invdepthmap = cv2.resize(invdepthmap, resolution)
+-            self.invdepthmap[self.invdepthmap < 0] = 0
++            if invdepthmap.shape[:2] != (self.image_height, self.image_width):
++                invdepthmap = cv2.resize(invdepthmap, (self.image_width, self.image_height), interpolation=cv2.INTER_NEAREST)
++            if invdepthmap.ndim != 2:
++                invdepthmap = invdepthmap[..., 0]
++            invdepthmap = invdepthmap.astype(np.float32)
++            invdepthmap[invdepthmap < 0] = 0
+             self.depth_reliable = True
+-
+             if depth_params is not None:
+                 if depth_params["scale"] < 0.2 * depth_params["med_scale"] or depth_params["scale"] > 5 * depth_params["med_scale"]:
+                     self.depth_reliable = False
+-                    self.depth_mask *= 0
+-                
+                 if depth_params["scale"] > 0:
+-                    self.invdepthmap = self.invdepthmap * depth_params["scale"] + depth_params["offset"]
+-
+-            if self.invdepthmap.ndim != 2:
+-                self.invdepthmap = self.invdepthmap[..., 0]
+-            self.invdepthmap = torch.from_numpy(self.invdepthmap[None]).to(self.data_device)
++                    # 0 stays 0 (= no prior at this pixel), the offset is applied to valid pixels only
++                    invdepthmap = np.where(invdepthmap > 0, invdepthmap * depth_params["scale"] + depth_params["offset"], 0).astype(np.float32)
++            if not (invdepthmap > 0).any():
++                self.depth_reliable = False
++            self.invdepth16 = torch.from_numpy(invdepthmap[None].astype(np.float16)).to(self.data_device)
+ 
+         self.zfar = 100.0
+         self.znear = 0.01
+@@ -87,7 +90,26 @@
+         self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
+         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
+         self.camera_center = self.world_view_transform.inverse()[3, :3]
+-        
++
++    @property
++    def original_image(self):
++        return self.image_u8.to("cuda", non_blocking=True).float() / 255.0
++
++    @property
++    def alpha_mask(self):
++        return None if self.valid_mask is None else self.valid_mask.to("cuda", non_blocking=True).float()
++
++    @property
++    def invdepthmap(self):
++        return None if self.invdepth16 is None else self.invdepth16.to("cuda", non_blocking=True).float()
++
++    @property
++    def depth_mask(self):
++        if self.invdepth16 is None:
++            return None
++        m = (self.invdepth16.to("cuda", non_blocking=True) > 0).float()
++        return m if self.valid_mask is None else m * self.alpha_mask
++
+ class MiniCam:
+     def __init__(self, width, height, fovy, fovx, znear, zfar, world_view_transform, full_proj_transform):
+         self.image_width = width
+--- a/scene/dataset_readers.py	2026-12-05 10:07:39.534267496 +0100
++++ b/scene/dataset_readers.py	2026-12-05 10:13:34.930871954 +0100
+@@ -36,6 +36,7 @@
+     width: int
+     height: int
+     is_test: bool
++    mask_path: str = ""  # [gs3d_depth] optional validity mask (255 = use), <source>/masks/<image name without ext>.png
+ 
+ class SceneInfo(NamedTuple):
+     point_cloud: BasicPointCloud
+@@ -71,10 +72,8 @@
+ def readColmapCameras(cam_extrinsics, cam_intrinsics, depths_params, images_folder, depths_folder, test_cam_names_list):
+     cam_infos = []
+     for idx, key in enumerate(cam_extrinsics):
+-        sys.stdout.write('\r')
+-        # the exact output you're looking for:
+-        sys.stdout.write("Reading camera {}/{}".format(idx+1, len(cam_extrinsics)))
+-        sys.stdout.flush()
++        if (idx + 1) % 500 == 0 or idx + 1 == len(cam_extrinsics):  # [gs3d_depth] no carriage-return spam in train.log
++            print("Reading camera {}/{}".format(idx+1, len(cam_extrinsics)), flush=True)
+ 
+         extr = cam_extrinsics[key]
+         intr = cam_intrinsics[extr.camera_id]
+@@ -109,9 +108,11 @@
+         image_name = extr.name
+         depth_path = os.path.join(depths_folder, f"{extr.name[:-n_remove]}.png") if depths_folder != "" else ""
+ 
++        mask_path = os.path.join(os.path.dirname(os.path.normpath(images_folder)), "masks", f"{extr.name[:-n_remove]}.png")
++        mask_path = mask_path if os.path.exists(mask_path) else ""
+         cam_info = CameraInfo(uid=uid, R=R, T=T, FovY=FovY, FovX=FovX, depth_params=depth_params,
+                               image_path=image_path, image_name=image_name, depth_path=depth_path,
+-                              width=width, height=height, is_test=image_name in test_cam_names_list)
++                              width=width, height=height, is_test=image_name in test_cam_names_list, mask_path=mask_path)
+         cam_infos.append(cam_info)
+ 
+     sys.stdout.write('\n')
+@@ -177,7 +178,9 @@
+             sys.exit(1)
+ 
+     if eval:
+-        if "360" in path:
++        if os.path.exists(os.path.join(path, "sparse/0", "test.txt")):
++            llffhold = 0  # [gs3d_depth] the shared held-out split sparse/0/test.txt takes precedence
++        elif "360" in path:
+             llffhold = 8
+         if llffhold:
+             print("------------LLFF HOLD-------------")
+@@ -197,7 +200,9 @@
+         depths_folder=os.path.join(path, depths) if depths != "" else "", test_cam_names_list=test_cam_names_list)
+     cam_infos = sorted(cam_infos_unsorted.copy(), key = lambda x : x.image_name)
+ 
+-    train_cam_infos = [c for c in cam_infos if train_test_exp or not c.is_test]
++    # [gs3d_depth] strict hold-out: validation views are never trained on, also not with --train_test_exp
++    # (upstream trains on their left half); exposure compensation then applies to training views only.
++    train_cam_infos = [c for c in cam_infos if not c.is_test]
+     test_cam_infos = [c for c in cam_infos if c.is_test]
+ 
+     nerf_normalization = getNerfppNorm(train_cam_infos)
+--- a/scene/gaussian_model.py	2026-12-05 10:07:39.534267496 +0100
++++ b/scene/gaussian_model.py	2026-12-05 10:14:00.862916133 +0100
+@@ -251,9 +251,11 @@
+ 
+         elements = np.empty(xyz.shape[0], dtype=dtype_full)
+         attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+-        elements[:] = list(map(tuple, attributes))
+-        el = PlyElement.describe(elements, 'vertex')
+-        PlyData([el]).write(path)
++        # [gs3d_depth] same bytes as upstream (float32, same property order), written without the per-row tuple conversion
++        elements = attributes.astype(np.float32, copy=False).view(dtype=np.dtype(dtype_full)).reshape(-1)
++        tmp = path + ".tmp"
++        PlyData([PlyElement.describe(elements, 'vertex')]).write(tmp)
++        os.replace(tmp, path)
+ 
+     def reset_opacity(self):
+         opacities_new = self.inverse_opacity_activation(torch.min(self.get_opacity, torch.ones_like(self.get_opacity)*0.01))
+--- a/utils/camera_utils.py	2026-12-05 10:07:39.534267496 +0100
++++ b/utils/camera_utils.py	2026-12-05 10:27:15.832266296 +0100
+@@ -17,8 +17,13 @@
+ 
+ WARNED = False
+ 
+-def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dataset):
++def decodeCam(cam_info, is_nerf_synthetic):
++    # [gs3d_depth] file decoding only (no CUDA calls), safe to run in worker threads
+     image = Image.open(cam_info.image_path)
++    image.load()
++    mask = None  # optional validity mask (255 = use)
++    if getattr(cam_info, "mask_path", ""):
++        mask = np.asarray(Image.open(cam_info.mask_path).convert("L")) > 127
+ 
+     if cam_info.depth_path != "":
+         try:
+@@ -38,7 +43,10 @@
+             raise
+     else:
+         invdepthmap = None
+-        
++    return image, mask, invdepthmap
++
++def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dataset, decoded=None):
++    image, mask, invdepthmap = decoded if decoded is not None else decodeCam(cam_info, is_nerf_synthetic)
+     orig_w, orig_h = image.size
+     if args.resolution in [1, 2, 4, 8]:
+         resolution = round(orig_w/(resolution_scale * args.resolution)), round(orig_h/(resolution_scale * args.resolution))
+@@ -64,14 +72,29 @@
+                   FoVx=cam_info.FovX, FoVy=cam_info.FovY, depth_params=cam_info.depth_params,
+                   image=image, invdepthmap=invdepthmap,
+                   image_name=cam_info.image_name, uid=id, data_device=args.data_device,
+-                  train_test_exp=args.train_test_exp, is_test_dataset=is_test_dataset, is_test_view=cam_info.is_test)
++                  train_test_exp=args.train_test_exp, is_test_dataset=is_test_dataset, is_test_view=cam_info.is_test, mask=mask)
+ 
+ def cameraList_from_camInfos(cam_infos, resolution_scale, args, is_nerf_synthetic, is_test_dataset):
++    # [gs3d_depth] decode images/depths with a thread pool (order preserved); GS3D_LOAD_THREADS, default 8
++    import os, time
++    from concurrent.futures import ThreadPoolExecutor
++    t0 = time.time()
++    # files are decoded in worker threads, chunk by chunk (bounded memory); the Camera objects (which make CUDA calls,
++    # not thread-safe at lazy initialisation) are built in this thread
+     camera_list = []
+-
+-    for id, c in enumerate(cam_infos):
+-        camera_list.append(loadCam(args, id, c, resolution_scale, is_nerf_synthetic, is_test_dataset))
+-
++    chunk = 48
++    with ThreadPoolExecutor(max_workers=int(os.environ.get("GS3D_LOAD_THREADS", "8"))) as ex:
++        nxt = [ex.submit(decodeCam, c, is_nerf_synthetic) for c in cam_infos[:chunk]]
++        for start in range(0, len(cam_infos), chunk):
++            cur = nxt
++            nxt = [ex.submit(decodeCam, c, is_nerf_synthetic) for c in cam_infos[start + chunk:start + 2 * chunk]]
++            for k, fu in enumerate(cur):
++                camera_list.append(loadCam(args, start + k, cam_infos[start + k], resolution_scale, is_nerf_synthetic, is_test_dataset, fu.result()))
++                del fu
++            cur = None
++    print("[gs3d_depth] loaded %d cameras in %.0f s (%d with a validity mask, %d with a depth prior, %d depth-reliable)" % (
++        len(camera_list), time.time() - t0, sum(c.valid_mask is not None for c in camera_list),
++        sum(c.invdepth16 is not None for c in camera_list), sum(c.depth_reliable for c in camera_list)), flush=True)
+     return camera_list
+ 
+ def camera_to_JSON(id, camera : Camera):

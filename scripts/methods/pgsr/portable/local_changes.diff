@@ -1,0 +1,302 @@
+diff --git a/scene/cameras.py b/scene/cameras.py
+index 34ed49a..b8e4cd5 100644
+--- a/scene/cameras.py
++++ b/scene/cameras.py
+@@ -29,6 +29,32 @@ def erode(bin_img, ksize=12):
+     out = 1 - dilate(1 - bin_img, ksize)
+     return out
+ 
++# [local patch] ---------------------------------------------------------------------------------------
++_DECODED = {}   # image_path -> HxWx3 uint8 array, filled by the threaded loader in utils/camera_utils.py
++
++def decode_rgb(image_path):
++    return np.array(Image.open(image_path).convert("RGB"))
++
++def load_rgb_u8(image_path, resolution):
++    """(3, H, W) uint8 tensor: 3 bytes/pixel instead of upstream's 16 (float32 RGB + float32 gray)"""
++    arr = _DECODED.pop(image_path, None)
++    if arr is None:
++        arr = decode_rgb(image_path)
++    if (arr.shape[1], arr.shape[0]) != tuple(resolution):
++        arr = np.array(Image.fromarray(arr).resize(resolution))
++    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
++
++def load_loss_mask(image_path, image_name, resolution):
++    """optional <source>/masks/<image_name>.png next to <source>/images: (1, H, W) uint8, 1 = use, 0 = ignore"""
++    p = os.path.join(os.path.dirname(os.path.dirname(image_path)), "masks", image_name + ".png")
++    if not os.path.exists(p):
++        return None
++    m = Image.open(p).convert("L")
++    if m.size != tuple(resolution):
++        m = m.resize(resolution, Image.NEAREST)
++    return torch.from_numpy((np.array(m) > 127).astype(np.uint8))[None]
++# -------------------------------------------------------------------------------------------------------
++
+ def process_image(image_path, resolution, ncc_scale):
+     image = Image.open(image_path)
+     if len(image.split()) > 3:
+@@ -84,11 +110,20 @@ class Camera(nn.Module):
+         self.original_image, self.image_gray, self.mask = None, None, None
+         self.preload_img = preload_img
+         self.ncc_scale = ncc_scale
+-        if self.preload_img:
++        if self.preload_img and ncc_scale == 1.0:
++            # [local patch] keep the image as uint8; the gray image is derived on the GPU in get_image()
++            self.original_image = load_rgb_u8(self.image_path, self.resolution).to(self.data_device)
++            self.original_image_gray = None
++        elif self.preload_img:
+             gt_image, gray_image, loaded_mask = process_image(self.image_path, self.resolution, ncc_scale)
+             self.original_image = gt_image.to(self.data_device)
+             self.original_image_gray = gray_image.to(self.data_device)
+             self.mask = loaded_mask
++        if self.mask is None and uid != 100000:
++            # [local patch] per-image loss mask (also used by render.py to drop masked pixels from the TSDF)
++            self.mask = load_loss_mask(self.image_path, self.image_name, self.resolution)
++            if self.mask is not None:
++                self.mask = self.mask.to(self.data_device)
+ 
+ 
+         self.zfar = 100.0
+@@ -104,6 +139,9 @@ class Camera(nn.Module):
+         self.plane_mask, self.non_plane_mask = None, None
+ 
+     def get_image(self):
++        if self.preload_img and self.original_image.dtype == torch.uint8:   # [local patch]
++            img = self.original_image.cuda().float() / 255.0
++            return img, (0.299 * img[0] + 0.587 * img[1] + 0.114 * img[2])[None]
+         if self.preload_img:
+             return self.original_image.cuda(), self.original_image_gray.cuda()
+         else:
+diff --git a/scene/gaussian_model.py b/scene/gaussian_model.py
+index e7a691c..5070072 100644
+--- a/scene/gaussian_model.py
++++ b/scene/gaussian_model.py
+@@ -259,9 +259,9 @@ class GaussianModel:
+         rotation = self._rotation.detach().cpu().numpy()
+ 
+         dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+-        elements = np.empty(xyz.shape[0], dtype=dtype_full)
+         attributes = np.concatenate((xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1)
+-        elements[:] = list(map(tuple, attributes))
++        # [local patch] same file content as upstream's list(map(tuple, ...)), without the per-point Python loop
++        elements = np.ascontiguousarray(attributes, dtype=np.float32).view(np.dtype(dtype_full)).reshape(-1)
+         el = PlyElement.describe(elements, 'vertex')
+         PlyData([el]).write(path)
+ 
+diff --git a/train.py b/train.py
+index 29508f0..d266563 100644
+--- a/train.py
++++ b/train.py
+@@ -78,8 +78,12 @@ def gen_virtul_cam(cam, trans_noise=1.0, deg_noise=15.0):
+                         preload_img=False, data_device = "cuda")
+     return virtul_cam
+ 
+-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
++def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, early_stop_delta=-1.0):
+     first_iter = 0
++    # [local patch] validation log, best checkpoint, early stopping
++    import json
++    t_start = time.time()
++    metrics_log, best_psnr, prev_psnr, stop_now = [], -1.0, None, False
+     tb_writer = prepare_output_and_logger(dataset)
+     # backup main code
+     cmd = f'cp ./train.py {dataset.model_path}/'
+@@ -165,12 +169,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+             render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+         
+         # Loss
+-        ssim_loss = (1.0 - ssim(image, gt_image))
++        # [local patch] per-image loss mask (1 = use): masked pixels are zeroed in render and ground truth
++        loss_mask = viewpoint_cam.mask.cuda().float() if viewpoint_cam.mask is not None else None
++        gt_image_l = gt_image if loss_mask is None else gt_image * loss_mask
++        image_l = image if loss_mask is None else image * loss_mask
++        ssim_loss = (1.0 - ssim(image_l, gt_image_l))
+         if 'app_image' in render_pkg and ssim_loss < 0.5:
+             app_image = render_pkg['app_image']
+-            Ll1 = l1_loss(app_image, gt_image)
++            Ll1 = l1_loss(app_image if loss_mask is None else app_image * loss_mask, gt_image_l)
+         else:
+-            Ll1 = l1_loss(image, gt_image)
++            Ll1 = l1_loss(image_l, gt_image_l)
+         image_loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss
+         loss = image_loss.clone()
+         
+@@ -188,6 +196,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+ 
+             image_weight = (1.0 - get_img_grad_weight(gt_image))
+             image_weight = (image_weight).clamp(0,1).detach() ** 2
++            if loss_mask is not None:   # [local patch]
++                image_weight = image_weight * loss_mask[0]
+             if not opt.wo_image_weight:
+                 # image_weight = erode(image_weight[None,None]).squeeze()
+                 normal_loss = weight * (image_weight * (((depth_normal - normal)).abs().sum(0))).mean()
+@@ -232,6 +242,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                             [pts_in_view_cam[:,0] * viewpoint_cam.Fx / pts_in_view_cam[:,2] + viewpoint_cam.Cx,
+                             pts_in_view_cam[:,1] * viewpoint_cam.Fy / pts_in_view_cam[:,2] + viewpoint_cam.Cy], -1).float()
+                 pixel_noise = torch.norm(pts_projections - pixels.reshape(*pts_projections.shape), dim=-1)
++                if loss_mask is not None:   # [local patch] no multi-view geometric / NCC loss on masked pixels
++                    d_mask = d_mask & (loss_mask.reshape(-1) > 0.5)
+                 if not opt.wo_use_geo_occ_aware:
+                     d_mask = d_mask & (pixel_noise < pixel_noise_th)
+                     weights = (1.0 / torch.exp(pixel_noise)).detach()
+@@ -313,8 +325,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                         
+                         ## compute neareast frame patch
+                         grid = patch_warp(H_ref_to_neareast.reshape(-1,3,3), ori_pixels_patch)
+-                        grid[:, :, 0] = 2 * grid[:, :, 0] / (W - 1) - 1.0
+-                        grid[:, :, 1] = 2 * grid[:, :, 1] / (H - 1) - 1.0
++                        # [local patch] normalise with the size of the NEAREST image: upstream uses the reference image's
++                        # W, H, which samples wrong patches when the two cameras have different resolutions
++                        Wn, Hn = int(nearest_cam.image_width / nearest_cam.ncc_scale), int(nearest_cam.image_height / nearest_cam.ncc_scale)
++                        grid[:, :, 0] = 2 * grid[:, :, 0] / (Wn - 1) - 1.0
++                        grid[:, :, 1] = 2 * grid[:, :, 1] / (Hn - 1) - 1.0
+                         _, nearest_image_gray = nearest_cam.get_image()
+                         sampled_gray_val = F.grid_sample(nearest_image_gray[None], grid.reshape(1, -1, 1, 2), align_corners=True)
+                         sampled_gray_val = sampled_gray_val.reshape(-1, total_patch_size)
+@@ -352,8 +367,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 progress_bar.close()
+ 
+             # Log and save
+-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), app_model)
+-            if (iteration in saving_iterations):
++            val = training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), app_model)
++            is_best = False
++            if val is not None:
++                # [local patch] metrics log, best checkpoint (state exactly as evaluated), early stopping
++                val.update(step=iteration, elapsed_s=round(time.time() - t_start, 1), num_gaussians=int(gaussians.get_xyz.shape[0]))
++                metrics_log.append(val)
++                with open(os.path.join(scene.model_path, "train_metrics.json"), "w") as f:
++                    json.dump(metrics_log, f, indent=1)
++                if val["psnr"] > best_psnr:
++                    best_psnr, is_best = val["psnr"], True
++                    torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt_best.pth")
++                    with open(os.path.join(scene.model_path, "best_iteration.txt"), "w") as f:
++                        f.write(str(iteration))
++                if early_stop_delta > 0 and iteration > opt.densify_until_iter and prev_psnr is not None \
++                        and val["psnr"] - prev_psnr < early_stop_delta:
++                    stop_now = True
++                    print("\n[ITER {}] Early stop: validation PSNR {:.3f} vs {:.3f} at the previous evaluation (< {} dB gain)".format(
++                        iteration, val["psnr"], prev_psnr, early_stop_delta))
++                prev_psnr = val["psnr"]
++            if (iteration in saving_iterations) or is_best or stop_now:
+                 print("\n[ITER {}] Saving Gaussians".format(iteration))
+                 scene.save(iteration)
+                     
+@@ -394,10 +427,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 gaussians.optimizer.zero_grad(set_to_none = True)
+                 app_model.optimizer.zero_grad(set_to_none = True)
+ 
+-            if (iteration in checkpoint_iterations):
++            if (iteration in checkpoint_iterations) or stop_now:
+                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
+                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+                 app_model.save_weights(scene.model_path, iteration)
++            if stop_now:   # [local patch]
++                progress_bar.close()
++                break
+     
+     app_model.save_weights(scene.model_path, opt.iterations)
+     torch.cuda.empty_cache()
+@@ -425,7 +461,11 @@ def prepare_output_and_logger(args):
+         print("Tensorboard not available: not logging progress")
+     return tb_writer
+ 
++_LPIPS = None   # [local patch] cached LPIPS(vgg) network
++
+ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, app_model):
++    global _LPIPS
++    val = None   # [local patch] metrics of the test split, returned to the training loop
+     if tb_writer:
+         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
+         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
+@@ -441,6 +481,8 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+             if config['cameras'] and len(config['cameras']) > 0:
+                 l1_test = 0.0
+                 psnr_test = 0.0
++                ssim_test = 0.0
++                lpips_test = 0.0
+                 for idx, viewpoint in enumerate(config['cameras']):
+                     out = renderFunc(viewpoint, scene.gaussians, *renderArgs, app_model=app_model)
+                     image = out["render"]
+@@ -453,11 +495,29 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+                         tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
+                         if iteration == testing_iterations[0]:
+                             tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
++                    # [local patch] masked pixels are ignored: zeroed in both images, PSNR over the valid pixels only
++                    n_valid = float(image.numel())
++                    if viewpoint.mask is not None:
++                        vm = viewpoint.mask.cuda().float()
++                        image, gt_image = image * vm, gt_image * vm
++                        n_valid = max(float(vm.sum()) * 3.0, 1.0)
+                     l1_test += l1_loss(image, gt_image).mean().double()
+-                    psnr_test += psnr(image, gt_image).mean().double()
++                    mse = ((image - gt_image) ** 2).sum().double() / n_valid
++                    psnr_test += 10.0 * torch.log10(1.0 / mse.clamp_min(1e-12))
++                    if config['name'] == 'test':
++                        if _LPIPS is None:
++                            from lpipsPyTorch.modules.lpips import LPIPS
++                            _LPIPS = LPIPS('vgg', '0.1').cuda().eval()
++                        ssim_test += ssim(image, gt_image).mean().double()
++                        lpips_test += _LPIPS(image[None], gt_image[None]).mean().double()
+                 psnr_test /= len(config['cameras'])
+                 l1_test /= len(config['cameras'])
+                 print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
++                if config['name'] == 'test':
++                    ssim_test /= len(config['cameras'])
++                    lpips_test /= len(config['cameras'])
++                    print("[ITER {}] Evaluating test: SSIM {} LPIPS(vgg) {} ({} views)".format(iteration, ssim_test, lpips_test, len(config['cameras'])))
++                    val = {"psnr": float(psnr_test), "ssim": float(ssim_test), "lpips": float(lpips_test)}
+                 if tb_writer:
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+@@ -466,6 +526,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
+             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
+             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+         torch.cuda.empty_cache()
++    return val
+ 
+ if __name__ == "__main__":
+     torch.set_num_threads(8)
+@@ -483,6 +544,7 @@ if __name__ == "__main__":
+     parser.add_argument("--quiet", action="store_true")
+     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
+     parser.add_argument("--start_checkpoint", type=str, default = None)
++    parser.add_argument("--early_stop_delta", type=float, default=-1.0)   # [local patch] dB; <= 0 disables early stopping
+     args = parser.parse_args(sys.argv[1:])
+     args.save_iterations.append(args.iterations)
+     
+@@ -494,7 +556,7 @@ if __name__ == "__main__":
+     # Start GUI server, configure and run training
+     # network_gui.init(args.ip, args.port)
+     torch.autograd.set_detect_anomaly(args.detect_anomaly)
+-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
++    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, args.early_stop_delta)
+ 
+     # All done
+     print("\nTraining complete.")
+diff --git a/utils/camera_utils.py b/utils/camera_utils.py
+index ceb2d46..5e90f6d 100644
+--- a/utils/camera_utils.py
++++ b/utils/camera_utils.py
+@@ -54,8 +54,19 @@ def loadCam(args, id, cam_info, resolution_scale):
+ def cameraList_from_camInfos(cam_infos, resolution_scale, args):
+     camera_list = []
+ 
+-    for id, c in enumerate(cam_infos):
+-        camera_list.append(loadCam(args, id, c, resolution_scale))
++    # [local patch] decode the images in threads, chunk by chunk; the cameras are still built serially
++    import os
++    from concurrent.futures import ThreadPoolExecutor
++    from scene import cameras as _cams
++    n_thr = int(os.environ.get("PGSR_LOAD_THREADS", "8"))
++    for s in range(0, len(cam_infos), 64):
++        chunk = cam_infos[s:s + 64]
++        if args.preload_img and args.ncc_scale == 1.0 and n_thr > 1:
++            with ThreadPoolExecutor(n_thr) as ex:
++                for c, arr in zip(chunk, ex.map(_cams.decode_rgb, [c.image_path for c in chunk])):
++                    _cams._DECODED[c.image_path] = arr
++        for id, c in enumerate(chunk, s):
++            camera_list.append(loadCam(args, id, c, resolution_scale))
+ 
+     return camera_list
+ 

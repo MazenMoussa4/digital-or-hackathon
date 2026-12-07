@@ -1,0 +1,29 @@
+# Loaded on top of Jazzy's nav2_bringup/params/nav2_params.yaml (later file wins).
+# Only what differs for us: map frame is `world` (I0/I6), and the robot is a 0.80 x 0.60 m cart.
+bt_navigator:
+  ros__parameters:
+    global_frame: world
+
+# Default MPPI controller kept (Regulated Pure Pursuit aborted more in testing); the cart turns slowly
+# in the cluttered OR, so allow 20 s (default 10) to move 0.5 m before "Failed to make progress".
+controller_server:
+  ros__parameters:
+    progress_checker:
+      movement_time_allowance: 20.0
+
+behavior_server:
+  ros__parameters:
+    global_frame: world
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      width: 5   # default 3 m leaves little room around a 0.84 m cart
+      height: 5
+      footprint: "[[0.42, 0.32], [0.42, -0.32], [-0.42, -0.32], [-0.42, 0.32]]"
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      global_frame: world
+      footprint: "[[0.42, 0.32], [0.42, -0.32], [-0.42, -0.32], [-0.42, 0.32]]"

@@ -1,0 +1,124 @@
+diff --git a/configs/dataset/colmap.yaml b/configs/dataset/colmap.yaml
+index 773aaf2..cceabd1 100644
+--- a/configs/dataset/colmap.yaml
++++ b/configs/dataset/colmap.yaml
+@@ -7,4 +7,6 @@ normalize_world_space: false
+ gsplat_image_downscale: false
+ camera_names: null  # Optional folder-name filter, e.g. [front_stereo_camera_left]
+ camera_ids: null    # Optional COLMAP numeric camera id filter, e.g. [2]
++val_list: null  # [local patch] text file with validation image names (one per line, relative to images/); overrides test_split_interval
++mask_dir: null  # [local patch] folder with masks mirroring images/ (<mask_dir>/<name>.png, 255 = use); null = <image>_mask.png next to the image
+ load_exif: true  # Load EXIF exposure data from JPEG images for post-processing
+diff --git a/threedgrut/datasets/__init__.py b/threedgrut/datasets/__init__.py
+index 81ad60c..2811edc 100644
+--- a/threedgrut/datasets/__init__.py
++++ b/threedgrut/datasets/__init__.py
+@@ -102,6 +102,8 @@ def make(name: str, config, ray_jitter):
+                 camera_ids=config.dataset.get("camera_ids", None),
+                 normalize_world_space=config.dataset.get("normalize_world_space", False),
+                 gsplat_image_downscale=gsplat_image_downscale,
++                val_list=config.dataset.get("val_list", None),
++                mask_dir=config.dataset.get("mask_dir", None),
+             )
+             val_dataset = ColmapDataset(
+                 config.path,
+@@ -113,6 +115,8 @@ def make(name: str, config, ray_jitter):
+                 camera_ids=config.dataset.get("camera_ids", None),
+                 normalize_world_space=config.dataset.get("normalize_world_space", False),
+                 gsplat_image_downscale=gsplat_image_downscale,
++                val_list=config.dataset.get("val_list", None),
++                mask_dir=config.dataset.get("mask_dir", None),
+             )
+         case "scannetpp":
+             train_dataset = ScannetppDataset(
+@@ -230,6 +234,8 @@ def make_test(name: str, config):
+                 camera_ids=config.dataset.get("camera_ids", None),
+                 normalize_world_space=config.dataset.get("normalize_world_space", False),
+                 gsplat_image_downscale=gsplat_image_downscale,
++                val_list=config.dataset.get("val_list", None),
++                mask_dir=config.dataset.get("mask_dir", None),
+             )
+         case "scannetpp":
+             dataset = ScannetppDataset(
+diff --git a/threedgrut/datasets/dataset_colmap.py b/threedgrut/datasets/dataset_colmap.py
+index 6dcc764..68f9954 100644
+--- a/threedgrut/datasets/dataset_colmap.py
++++ b/threedgrut/datasets/dataset_colmap.py
+@@ -58,6 +58,15 @@ def _get_relative_paths(path_dir: str) -> list[str]:
+     return paths
+ 
+ 
++def _read_name_list(list_path: str, dataset_path: str) -> set[str]:
++    """[local patch] Read image names (one per line, relative to images/) and return them without extension."""
++    if not os.path.isabs(list_path):
++        list_path = os.path.join(dataset_path, list_path)
++    with open(list_path, "r") as f:
++        names = [line.strip() for line in f]
++    return {os.path.splitext(name)[0] for name in names if name and not name.startswith("#")}
++
++
+ def _resize_image_folder(image_dir: str, resized_dir: str, factor: int) -> str:
+     logger.info(f"Downscaling images by {factor}x from {image_dir} to {resized_dir}.")
+     os.makedirs(resized_dir, exist_ok=True)
+@@ -125,7 +134,13 @@ class ColmapDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
+         camera_ids: Optional[list[int]] = None,
+         normalize_world_space: bool = False,
+         gsplat_image_downscale: bool = False,
++        val_list: Optional[str] = None,
++        mask_dir: Optional[str] = None,
+     ):
++        # [local patch] val_list: text file with the image names of the validation split (replaces test_split_interval)
++        # [local patch] mask_dir: folder with masks mirroring images/ (<mask_dir>/<image name>.png, 255 = use)
++        self.val_list = val_list
++        self.mask_dir = mask_dir
+         self.path = path
+         self.device = device
+         self.split = split
+@@ -167,7 +182,21 @@ class ColmapDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
+ 
+         # If test_split_interval is set, every test_split_interval frame will be excluded from the training set
+         # If test_split_interval is non-positive, all images will be used for training and testing
+-        if self.test_split_interval > 0:
++        if self.val_list:
++            val_names = _read_name_list(self.val_list, self.path)
++            frame_names = [os.path.splitext(extr.name)[0] for extr in self.cam_extrinsics]
++            is_val = np.array([name in val_names for name in frame_names], dtype=bool)
++            n_missing = len(val_names - set(frame_names))
++            if not is_val.any() or is_val.all():
++                raise ValueError(
++                    f"val_list {self.val_list} selects {int(is_val.sum())} of {len(frame_names)} COLMAP images."
++                )
++            logger.info(
++                f"Explicit validation list: {int(is_val.sum())} val / {int((~is_val).sum())} train images "
++                f"({n_missing} listed names not in the COLMAP model, split={self.split})"
++            )
++            indices = ~is_val if self.split == "train" else is_val
++        elif self.test_split_interval > 0:
+             if self.split == "train":
+                 indices = np.mod(indices, self.test_split_interval) != 0
+             else:
+@@ -566,7 +595,11 @@ class ColmapDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
+             else:
+                 image_path = os.path.join(self.path, self.get_images_folder(), extr.name)
+             self.image_paths.append(image_path)
+-            self.mask_paths.append(os.path.splitext(image_path)[0] + "_mask.png")
++            if self.mask_dir:
++                mask_root = self.mask_dir if os.path.isabs(self.mask_dir) else os.path.join(self.path, self.mask_dir)
++                self.mask_paths.append(os.path.join(mask_root, os.path.splitext(extr.name)[0] + ".png"))
++            else:
++                self.mask_paths.append(os.path.splitext(image_path)[0] + "_mask.png")
+ 
+         self.camera_centers = np.array(cam_centers)
+         _, diagonal = get_center_and_diag(self.camera_centers)
+@@ -726,7 +759,10 @@ class ColmapDataset(Dataset, BoundedMultiViewDataset, DatasetVisualization):
+ 
+         # Only add mask to dictionary if it exists
+         if os.path.exists(mask_path := self.mask_paths[idx]):
+-            mask = torch.from_numpy(np.array(Image.open(mask_path).convert("L"))).reshape(1, actual_h, actual_w, 1)
++            mask_image = Image.open(mask_path).convert("L")
++            if mask_image.size != (actual_w, actual_h):  # [local patch] accept masks of another resolution
++                mask_image = mask_image.resize((actual_w, actual_h), Image.Resampling.NEAREST)
++            mask = torch.from_numpy(np.array(mask_image)).reshape(1, actual_h, actual_w, 1)
+             output_dict["mask"] = mask
+ 
+         # Add EXIF exposure if available for this frame

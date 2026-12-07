@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OR Twin Studio</title>
+<!--
+  Desktop studio for an I5 release: splat + segmented objects + measurements + robot, with CAD-style view cube,
+  tools (inspect, measure, section, fly), layers, image adjustments, screenshots and optional live ROS.
+  Serve the repo root and open /scripts/web/studio.html:
+      py -m http.server 8080 --bind 127.0.0.1           (repo root)
+      http://127.0.0.1:8080/scripts/web/studio.html?release=../../release/v_semi2/&ws=ws://127.0.0.1:9090
+-->
+<style>
+  :root {
+    --bg: #17181b; --view: #1d1f23; --panel: #23252a; --panel2: #2a2d33; --line: #363a42;
+    --text: #e6e8eb; --muted: #9aa1ab; --accent: #4f9cf9; --pink: #f2408c; --ok: #34c759; --bad: #ff5a52;
+    --panel-w: 300px; font: 12.5px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; color: var(--text);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  body { display: grid; grid-template-columns: 48px 1fr var(--panel-w); grid-template-rows: 42px 1fr 26px; }
+  body.nopanel { --panel-w: 0px; }
+  button, input, select { font: inherit; color: inherit; }
+  button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 10px;
+           background: var(--panel); border-bottom: 1px solid var(--line); }
+  header .brand { font-weight: 700; letter-spacing: .2px; display: flex; align-items: center; gap: 8px; }
+  header .brand i { width: 10px; height: 10px; border-radius: 3px; background: linear-gradient(135deg, var(--pink), var(--accent)); }
+  header .rel { color: var(--muted); }
+  header .grow { flex: 1; }
+
+  #tools { grid-row: 2; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column;
+           align-items: center; gap: 4px; padding: 8px 0; }
+  #tools .sep { width: 26px; height: 1px; background: var(--line); margin: 4px 0; }
+  .tool { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 7px; border: 1px solid transparent;
+          background: transparent; padding: 0; position: relative; color: var(--muted); }
+  .tool svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .tool:hover { color: var(--text); background: var(--panel2); border-color: transparent; }
+  .tool.on { color: #fff; background: var(--accent); }
+  .tool[data-tip]:hover::after { content: attr(data-tip); position: absolute; left: 44px; top: 50%; transform: translateY(-50%);
+          background: #000c; color: #fff; padding: 3px 8px; border-radius: 5px; white-space: nowrap; z-index: 20; pointer-events: none; }
+
+  #view { grid-row: 2; position: relative; background: var(--view); overflow: hidden; }
+  #view canvas.main { display: block; position: absolute; inset: 0; }
+  #labels { position: absolute; inset: 0; pointer-events: none; }
+  .label { font: 600 11px/1.2 system-ui, sans-serif; color: #fff; padding: 2px 6px; border-radius: 4px; background: #000a;
+           white-space: nowrap; pointer-events: none; border-left: 3px solid var(--c, #999); }
+  .label.measure { background: #ffd23fe6; color: #111; border-left: 0; }
+  #cube { position: absolute; top: 10px; right: 10px; width: 120px; user-select: none; }
+  #cube canvas { display: block; width: 120px; height: 120px; cursor: pointer; }
+  #cube .row { display: flex; justify-content: center; gap: 4px; margin-top: 2px; }
+  #cube .row button { padding: 1px 6px; font-size: 11px; background: #0006; border-color: #fff2; }
+  #cubeTip { position: absolute; top: 132px; right: 10px; width: 120px; text-align: center; color: var(--muted); font-size: 11px; }
+  #drop { position: absolute; inset: 12px; border: 2px dashed var(--accent); border-radius: 12px; display: none; place-items: center;
+          background: #4f9cf91a; font-size: 16px; pointer-events: none; }
+  #view.dragging #drop { display: grid; }
+  #crosshair { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; display: none; pointer-events: none;
+               background: linear-gradient(#fff9, #fff9) center/2px 14px no-repeat, linear-gradient(#fff9, #fff9) center/14px 2px no-repeat; }
+  body.flying #crosshair { display: block; }
+
+  #panel { grid-row: 2; background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; }
+  body.nopanel #panel { display: none; }
+  details { border-bottom: 1px solid var(--line); }
+  summary { padding: 9px 12px; cursor: pointer; font-weight: 650; list-style: none; display: flex; align-items: center; gap: 6px; }
+  summary::before { content: "▸"; color: var(--muted); transition: transform .15s; }
+  details[open] summary::before { transform: rotate(90deg); }
+  .sec { padding: 2px 12px 12px; display: grid; gap: 6px; }
+  .row2 { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; }
+  .layer { display: grid; grid-template-columns: 18px 1fr 80px; align-items: center; gap: 6px; }
+  .layer input[type=range] { width: 80px; }
+  .muted { color: var(--muted); }
+  input[type=range] { accent-color: var(--accent); }
+  input[type=checkbox] { accent-color: var(--accent); margin: 0; }
+  input[type=text], select { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; width: 100%; }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { flex: 1; border: 0; border-radius: 0; background: transparent; }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .slider { display: grid; grid-template-columns: 76px 1fr 44px; align-items: center; gap: 6px; }
+  .slider output { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #objList { max-height: 260px; overflow-y: auto; display: grid; gap: 1px; }
+  .obj { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center; padding: 4px 6px; border-radius: 5px; cursor: pointer; }
+  .obj:hover { background: var(--panel2); }
+  .obj.sel { background: #4f9cf933; }
+  .obj i { width: 10px; height: 10px; border-radius: 3px; }
+  .obj span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin: 0; }
+  dt { color: var(--muted); } dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .meas { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; padding: 3px 0; border-bottom: 1px dashed var(--line); }
+  .meas b { font-variant-numeric: tabular-nums; }
+  .x { padding: 0 6px; line-height: 18px; }
+
+  footer { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; padding: 0 10px; background: var(--panel);
+           border-top: 1px solid var(--line); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+  footer .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); margin-right: 5px; vertical-align: 0; }
+  .dot.on { background: var(--ok); }
+
+  #help { position: fixed; inset: 0; background: #0009; display: none; place-items: center; z-index: 50; }
+  #help.on { display: grid; }
+  #help .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px 22px; max-width: 560px; }
+  #help h2 { margin: 0 0 10px; font-size: 15px; }
+  #help table { border-collapse: collapse; } #help td { padding: 3px 14px 3px 0; vertical-align: top; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; background: var(--panel2); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>OR Twin Studio</div>
+  <div class="rel" id="relName">–</div>
+  <div class="grow"></div>
+  <button id="openBtn" title="Open a .ply / .spz / .splat file (or drop it on the view)">Open file…</button>
+  <input id="fileIn" type="file" accept=".ply,.spz,.splat,.ksplat" hidden>
+  <button id="shotBtn" title="Save a PNG of the view (P)">Screenshot</button>
+  <button id="helpBtn" title="Shortcuts (?)">?</button>
+  <button id="panelBtn" title="Show / hide the control panel (Tab)">Panel</button>
+</header>
+
+<nav id="tools" aria-label="Tools">
+  <button class="tool on" data-tool="orbit" data-tip="Orbit / pan / zoom (O)" aria-label="Orbit">
+    <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 4v4h-4"/><circle cx="12" cy="12" r="2"/></svg></button>
+  <button class="tool" data-tool="fly" data-tip="Fly through: drag to look, WASD + Q/E, Shift = fast (F)" aria-label="Fly">
+    <svg viewBox="0 0 24 24"><path d="M3 11l18-7-7 18-2.5-7.5z"/></svg></button>
+  <div class="sep"></div>
+  <button class="tool" data-tool="inspect" data-tip="Inspect: click an object (I)" aria-label="Inspect">
+    <svg viewBox="0 0 24 24"><path d="M5 3l12 9-5.5 1L9 19z"/><path d="M14 14l5 5"/></svg></button>
+  <button class="tool" data-tool="measure" data-tip="Measure: click two points on the scene (M)" aria-label="Measure">
+    <svg viewBox="0 0 24 24"><rect x="2.5" y="8" width="19" height="8" rx="1.5" transform="rotate(-30 12 12)"/><path d="M8.3 9.6l1.2 2M11 8l1.6 2.8M13.8 6.5l1.2 2"/></svg></button>
+  <button class="tool" data-tool="section" data-tip="Section: cut away everything above a height (C)" aria-label="Section">
+    <svg viewBox="0 0 24 24"><path d="M3 9l9-5 9 5-9 5z"/><path d="M3 14l9 5 9-5" stroke-dasharray="2 2"/><path d="M2 11.5h20"/></svg></button>
+  <div class="sep"></div>
+  <button class="tool" data-act="home" data-tip="Home view (H)" aria-label="Home view">
+    <svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/></svg></button>
+  <button class="tool" data-act="fit" data-tip="Frame the robot (R)" aria-label="Frame robot">
+    <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg></button>
+  <button class="tool" data-act="shot" data-tip="Screenshot (P)" aria-label="Screenshot">
+    <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></button>
+</nav>
+
+<main id="view">
+  <div id="labels"></div>
+  <div id="crosshair"></div>
+  <div id="cube"><canvas id="cubeCanvas" width="240" height="240" aria-label="View cube: click a face, edge or corner"></canvas>
+    <div class="row"><button id="isoBtn" title="Isometric (0)">ISO</button><button id="projBtn" title="Perspective / orthographic (5)">PERSP</button></div></div>
+  <div id="cubeTip"></div>
+  <div id="drop">Drop a splat file to open it</div>
+</main>
+
+<aside id="panel" aria-label="Control panel">
+  <details open><summary>Layers</summary><div class="sec" id="layers"></div></details>
+  <details open><summary>Objects <span class="muted" id="objCount"></span></summary><div class="sec">
+    <input type="text" id="objSearch" placeholder="Filter objects…" aria-label="Filter objects">
+    <div id="objList"></div></div></details>
+  <details open><summary>Inspector</summary><div class="sec" id="inspector"><span class="muted">Pick the Inspect tool and click an object, or click one in the list.</span></div></details>
+  <details><summary>Measurements <span class="muted" id="measCount"></span></summary><div class="sec">
+    <div id="measList" class="muted">Pick the Measure tool and click two points.</div>
+    <button id="measClear">Clear all</button></div></details>
+  <details><summary>Section</summary><div class="sec">
+    <label class="row2"><span>Cut above height</span><input type="checkbox" id="secOn"></label>
+    <div class="slider"><span>Height</span><input type="range" id="secH" min="0.1" max="3.3" step="0.01" value="2.2"><output id="secHo">2.20 m</output></div>
+    <div class="seg"><button data-h="2.2">Ceiling off</button><button data-h="1.2">Floor plan</button><button data-h="0.5">Low</button></div></div></details>
+  <details><summary>View</summary><div class="sec">
+    <div class="seg" id="projSeg"><button data-p="persp" class="on">Perspective</button><button data-p="ortho">Orthographic</button></div>
+    <div class="slider"><span>Field of view</span><input type="range" id="fov" min="25" max="100" value="60"><output id="fovo">60°</output></div>
+    <div class="slider"><span>Fly speed</span><input type="range" id="speed" min="0.3" max="6" step="0.1" value="1.5"><output id="speedo">1.5 m/s</output></div>
+    <div class="row2"><span>Background</span><input type="color" id="bg" value="#1d1f23" aria-label="Background colour"></div>
+    <div class="row2"><span>Opened file up-axis</span><select id="upAxis" style="width:150px"><option value="z">Z up (release)</option><option value="-y">Y down (COLMAP)</option><option value="y">Y up</option></select></div></div></details>
+  <details><summary>Adjustments</summary><div class="sec" id="adjust"></div></details>
+  <details><summary>Live ROS</summary><div class="sec">
+    <label class="row2"><span>Connect to rosbridge</span><input type="checkbox" id="rosOn" checked></label>
+    <input type="text" id="wsUrl" aria-label="rosbridge URL">
+    <div class="muted" id="rosInfo">Robot pose, joints and live object distances update when ROS runs.</div></div></details>
+</aside>
+
+<footer>
+  <span><span class="dot" id="rosDot"></span><span id="rosTxt">ROS off</span></span>
+  <span id="toolHint" class="grow">Orbit: drag to rotate, right-drag to pan, wheel to zoom, double-click to set the pivot</span>
+  <span id="pickTxt"></span>
+  <span id="splatTxt">splat: loading…</span>
+  <span id="fpsTxt"></span>
+</footer>
+
+<div id="help" role="dialog" aria-modal="true" aria-label="Shortcuts"><div class="card">
+  <h2>Shortcuts</h2>
+  <table>
+    <tr><td><kbd>O</kbd> <kbd>F</kbd> <kbd>I</kbd> <kbd>M</kbd> <kbd>C</kbd></td><td>Orbit, Fly, Inspect, Measure, Section tool</td></tr>
+    <tr><td><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <kbd>Q</kbd><kbd>E</kbd> <kbd>Shift</kbd></td><td>Fly: move, down/up, faster (drag to look)</td></tr>
+    <tr><td><kbd>1</kbd>–<kbd>6</kbd> <kbd>0</kbd></td><td>Front, Back, Right, Left, Top, Bottom, Isometric</td></tr>
+    <tr><td><kbd>5</kbd></td><td>Toggle perspective / orthographic</td></tr>
+    <tr><td><kbd>H</kbd> <kbd>R</kbd></td><td>Home view, frame the robot</td></tr>
+    <tr><td><kbd>B</kbd> <kbd>L</kbd> <kbd>G</kbd> <kbd>T</kbd></td><td>Objects, labels, grid, tint segments on the splat</td></tr>
+    <tr><td><kbd>P</kbd></td><td>Screenshot (PNG, with adjustments)</td></tr>
+    <tr><td><kbd>Esc</kbd></td><td>Cancel measuring / clear selection</td></tr>
+    <tr><td><kbd>Tab</kbd> <kbd>?</kbd></td><td>Panel, this help</td></tr>
+    <tr><td>Double-click</td><td>Set the orbit pivot on the surface</td></tr>
+    <tr><td>View cube</td><td>Click a face, edge or corner to snap the view</td></tr>
+  </table>
+  <p class="muted" style="margin:10px 0 0" id="scaleNote"></p>
+</div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/roslib@1.4.1/build/roslib.min.js"></script>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js",
+    "urdf-loader": "https://cdn.jsdelivr.net/npm/urdf-loader@0.13.1/src/URDFLoader.js"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { PLYLoader } from "three/addons/loaders/PLYLoader.js";
+import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
+import { SparkRenderer, SplatMesh, SplatEdit, SplatEditSdf, SplatEditSdfType, SplatEditRgbaBlendMode } from "@sparkjsdev/spark";
+import URDFLoader from "urdf-loader";
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const RELEASE = (params.get("release") || "../../release/v_semi2/").replace(/\/?$/, "/");
+$("wsUrl").value = params.get("ws") || `ws://${location.hostname || "127.0.0.1"}:9090`;
+$("relName").textContent = RELEASE.replace(/^.*release\//, "release/");
+const PALETTE = [0xf2408c, 0x4f9cf9, 0xf2a626, 0x4dcc73, 0xa666e6, 0x26ccd9, 0xe6d933, 0xff7a45];
+const hex = (c) => `#${c.toString(16).padStart(6, "0")}`;
+const fmt = (v, d = 2) => Number(v).toFixed(d);
+// Spark SDF conventions (unit box is +-0.5 * scale; plane keeps z <= 0 of its local frame). Calibrated in the browser.
+const BOX_SDF_SCALE = 0.5;
+
+// ---------- renderer, scene, cameras -----------------------------------------------------------------------
+const view = $("view");
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.domElement.className = "main";
+view.prepend(renderer.domElement);
+const labelRenderer = new CSS2DRenderer({ element: $("labels") });
+const scene = new THREE.Scene();
+scene.background = new THREE.Color($("bg").value);
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 2.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(3, 6, 4); scene.add(sun);
+// Everything inside `world` is in ROS/I0 coordinates (Z up, metres); one -90 deg X rotation maps it to three.js Y-up.
+const world = new THREE.Group(); world.rotation.x = -Math.PI / 2; scene.add(world);
+world.updateMatrixWorld();
+const toThree = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(world.matrixWorld);
+const toRos = (v) => world.worldToLocal(v.clone());
+
+const persp = new THREE.PerspectiveCamera(60, 1, 0.02, 300);
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, -100, 300);
+let camera = persp;
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.dampingFactor = 0.12;
+renderer.localClippingEnabled = false;
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h, false); renderer.domElement.style.width = w + "px"; renderer.domElement.style.height = h + "px";
+  labelRenderer.setSize(w, h);
+  persp.aspect = w / h; persp.updateProjectionMatrix();
+  setOrthoFrustum();
+}
+function setOrthoFrustum() {
+  const d = camera === ortho ? ortho.userData.dist || 6 : persp.position.distanceTo(controls.target);
+  const h = d * Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)), a = view.clientWidth / Math.max(1, view.clientHeight);
+  Object.assign(ortho, { left: -h * a, right: h * a, top: h, bottom: -h }); ortho.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(view);
+
+// ---------- release ----------------------------------------------------------------------------------------
+const sceneJson = await (await fetch(RELEASE + "scene.json")).json();
+$("scaleNote").textContent = `Scale: ${sceneJson.align?.scale_status || "as delivered"}`;
+const layersRoot = { objects: new THREE.Group(), segments: new THREE.Group(), labels: new THREE.Group(), measured: new THREE.Group(), measure: new THREE.Group() };
+Object.values(layersRoot).forEach((g) => world.add(g));
+
+let splat = null;
+const L = {};  // layer state, filled by the layers panel below (applyLayers may run earlier from loaders)
+function loadSplat(opts, upAxis = "z") {
+  if (splat) { splat.parent.remove(splat); splat.dispose?.(); }
+  splat = new SplatMesh(opts);
+  splat.minRaycastOpacity = 0.25;
+  if (upAxis === "z") world.add(splat);
+  else { scene.add(splat); splat.rotation.x = upAxis === "-y" ? Math.PI : 0; }
+  $("splatTxt").textContent = "splat: loading…";
+  splat.initialized.then(() => { $("splatTxt").textContent = `splat: ${(splat.numSplats / 1e6).toFixed(2)} M`; applyLayers(); requestAnimationFrame(reattachEdits); })
+    .catch((e) => { $("splatTxt").textContent = `splat failed: ${e.message || e}`; });
+}
+loadSplat({ url: RELEASE + sceneJson.splat });
+
+// robot
+const base = new THREE.Group(); world.add(base);
+const setPose = (x, y, yaw) => { base.position.set(x, y, 0); base.rotation.set(0, 0, yaw); };
+setPose(sceneJson.robot.position[0], sceneJson.robot.position[1], THREE.MathUtils.degToRad(sceneJson.robot.yaw_deg));
+let robot = null;
+new URDFLoader().load(RELEASE + sceneJson.robot.urdf, (r) => {
+  robot = r; for (const [n, v] of Object.entries(sceneJson.robot.joints || {})) robot.setJointValue(n, v);
+  base.add(robot); applyLayers();
+});
+
+// grid + axes
+const grid = new THREE.GridHelper(20, 40, 0x5a6270, 0x343842); grid.position.y = 0.002; scene.add(grid);
+const axes = new THREE.AxesHelper(0.8); world.add(axes);
+
+// objects
+const objs = sceneJson.objects ? (await (await fetch(RELEASE + sceneJson.objects)).json()).filter((o) => o.cls && o.size) : [];
+const named = objs.filter((o) => o.cls !== "other_segment" && o.cls !== "robot");
+const pickBoxes = [];
+let k = 0;
+for (const o of objs) {
+  if (o.cls === "robot") continue;
+  const isNamed = o.cls !== "other_segment";
+  o.color = isNamed ? PALETTE[k++ % PALETTE.length] : 0x9aa1ab;
+  o.volume = o.size[0] * o.size[1] * o.size[2];
+  const geo = new THREE.BoxGeometry(...o.size);
+  const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: o.color, transparent: true, opacity: isNamed ? 0.95 : 0.3 }));
+  const pick = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: o.color, transparent: true, opacity: 0.16, depthWrite: false }));
+  pick.visible = false; pick.userData.obj = o;
+  for (const m of [edges, pick]) { m.position.set(...o.center); m.rotation.z = THREE.MathUtils.degToRad(o.yaw_deg); }
+  (isNamed ? layersRoot.objects : layersRoot.segments).add(edges, pick);
+  o.edges = edges; o.fill = pick; pickBoxes.push(pick);
+  if (isNamed) {
+    const el = document.createElement("div"); el.className = "label"; el.style.setProperty("--c", hex(o.color));
+    el.textContent = o.label.replaceAll("_", " ");
+    const lab = new CSS2DObject(el); lab.position.set(o.center[0], o.center[1], o.center[2] + o.size[2] / 2 + 0.12);
+    layersRoot.labels.add(lab);
+  }
+}
+$("objCount").textContent = objs.length ? `${named.length} labelled · ${objs.length - named.length - 1} segments` : "none in this release";
+
+// delivered measurements
+const measurements = sceneJson.measurements ? await (await fetch(RELEASE + sceneJson.measurements)).json() : null;
+for (const d of measurements?.distances || []) {
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...d.point_a), new THREE.Vector3(...d.point_b)]),
+    new THREE.LineBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true }));
+  line.renderOrder = 10;  // overlay pass: drawn after the splat
+  const el = document.createElement("div"); el.className = "label measure";
+  el.textContent = `${d.object_a} ↔ ${d.object_b} ${fmt(d.min_distance_m)} m`.replaceAll("_", " ");
+  const lab = new CSS2DObject(el); lab.position.set(...d.point_a.map((v, i) => (v + d.point_b[i]) / 2));
+  layersRoot.measured.add(line, lab);
+}
+
+// lazily loaded heavy layers
+const lazy = {};
+async function ensureMesh() {
+  if (lazy.mesh || !sceneJson.mesh) return lazy.mesh;
+  $("splatTxt").textContent = "loading mesh…";
+  const geo = await new PLYLoader().loadAsync(RELEASE + sceneJson.mesh);
+  lazy.mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, transparent: true }));
+  world.add(lazy.mesh); $("splatTxt").textContent = `mesh: ${(geo.index.count / 3 / 1e3).toFixed(0)} k triangles`;
+  return lazy.mesh;
+}
+async function ensurePoints() {
+  if (lazy.points || !sceneJson.points) return lazy.points;
+  $("splatTxt").textContent = "loading points…";
+  const geo = await new PLYLoader().loadAsync(RELEASE + sceneJson.points);
+  geo.userData.rgb = geo.getAttribute("color").array.slice();
+  lazy.points = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.025, vertexColors: true }));
+  world.add(lazy.points); $("splatTxt").textContent = `points: ${(geo.getAttribute("position").count / 1e3).toFixed(0)} k`;
+  return lazy.points;
+}
+function colorPointsBySegment(on) {
+  const geo = lazy.points?.geometry; if (!geo) return;
+  const col = geo.getAttribute("color"), pos = geo.getAttribute("position").array;
+  if (!on) { col.array.set(geo.userData.rgb); col.needsUpdate = true; return; }
+  if (!geo.userData.seg) {
+    // PLYLoader keeps uchar colours as a normalized Uint8 attribute: write sRGB bytes, not floats
+    const seg = new col.array.constructor(col.array.length).fill(col.normalized ? 71 : 0.28), k = col.normalized ? 1 : 1 / 255;
+    // bigger boxes first so smaller (more specific) objects win where boxes overlap
+    for (const o of [...objs].filter((o) => o.cls !== "robot").sort((a, b) => b.volume - a.volume)) {
+      const yaw = THREE.MathUtils.degToRad(o.yaw_deg), cs = Math.cos(yaw), sn = Math.sin(yaw);
+      const [cx, cy, cz] = o.center, hx = o.size[0] / 2, hy = o.size[1] / 2, hz = o.size[2] / 2;
+      const h = o.cls === "other_segment" ? new THREE.Color().setHSL((o.id * 0.618) % 1, 0.55, 0.55).getHex() : o.color;
+      const r = (h >> 16) * k, g = ((h >> 8) & 255) * k, b = (h & 255) * k;
+      for (let i = 0; i < pos.length; i += 3) {
+        const dz = pos[i + 2] - cz; if (dz > hz || dz < -hz) continue;
+        const dx = pos[i] - cx, dy = pos[i + 1] - cy, lx = dx * cs + dy * sn, ly = -dx * sn + dy * cs;
+        if (lx > hx || lx < -hx || ly > hy || ly < -hy) continue;
+        seg[i] = r; seg[i + 1] = g; seg[i + 2] = b;
+      }
+    }
+    geo.userData.seg = seg;
+  }
+  col.array.set(geo.userData.seg); col.needsUpdate = true;
+}
+
+// splat edits: segment tint, selection highlight, section cut
+const tintEdit = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.02 });
+const sectionEdit = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.01 });
+const selectEdit = new SplatEdit({ rgbaBlendMode: SplatEditRgbaBlendMode.MULTIPLY, softEdge: 0.03 });
+// Spark applies an edit whenever it is in the scene (visible is ignored), so edits are attached / detached instead.
+const showEdit = (e, on) => (on ? world.add(e) : world.remove(e));
+// Edits attached before the first splat finished loading leave it blank: re-attach once it is ready.
+function reattachEdits() { if (L.splat) for (const e of [tintEdit, sectionEdit, selectEdit]) if (e.parent) { world.remove(e); world.add(e); } }
+const boxSdf = (o, color, opacity = 1) => {
+  const s = new SplatEditSdf({ type: SplatEditSdfType.BOX, color: new THREE.Color(color), opacity });
+  s.position.set(...o.center); s.rotation.z = THREE.MathUtils.degToRad(o.yaw_deg);
+  s.scale.set(...o.size.map((v) => v * BOX_SDF_SCALE)); return s;
+};
+for (const o of named) tintEdit.add(boxSdf(o, new THREE.Color(o.color).lerp(new THREE.Color(1, 1, 1), 0.15)));
+const sectionSdf = new SplatEditSdf({ type: SplatEditSdfType.PLANE, opacity: 0 });
+sectionSdf.rotation.x = Math.PI;  // keep below the cut, remove above (calibrated)
+sectionEdit.add(sectionSdf);
+
+// ---------- layers panel -----------------------------------------------------------------------------------
+const LAYERS = [
+  ["splat", "Gaussian splat", true, true], ["mesh", "Surface mesh", false, true, !sceneJson.mesh], ["points", "Surface points", false, false, !sceneJson.points],
+  ["segcolor", "Color points by segment", false, false, !objs.length], ["objects", "Labelled objects", true], ["segments", "Unlabelled segments", false, false, !objs.length],
+  ["labels", "Labels", true], ["tint", "Tint segments on splat", false, false, !named.length], ["measured", "Delivered distances", false, false, !measurements],
+  ["robot", "Robot (URDF)", true, true], ["grid", "Floor grid", true], ["axes", "World axes", true],
+];
+
+for (const [id, label, on, hasOpacity, disabled] of LAYERS) {
+  L[id] = { on, opacity: 1 };
+  const row = document.createElement("label"); row.className = "layer";
+  row.innerHTML = `<input type="checkbox" ${on ? "checked" : ""} ${disabled ? "disabled" : ""}><span class="${disabled ? "muted" : ""}">${label}</span>` +
+    (hasOpacity ? `<input type="range" min="0" max="1" step="0.05" value="1" aria-label="${label} opacity">` : "<span></span>");
+  const [cb, , op] = row.children;
+  cb.addEventListener("change", () => { L[id].on = cb.checked; applyLayers(); });
+  if (hasOpacity) op.addEventListener("input", () => { L[id].opacity = +op.value; applyLayers(); });
+  L[id].cb = cb;
+  $("layers").append(row);
+}
+const toggleLayer = (id) => { if (L[id].cb.disabled) return; L[id].cb.checked = !L[id].cb.checked; L[id].on = L[id].cb.checked; applyLayers(); };
+async function applyLayers() {
+  if (!L.splat) return;
+  if (splat) { splat.visible = L.splat.on; splat.opacity = L.splat.opacity; }
+  if (L.mesh.on) await ensureMesh();
+  if (lazy.mesh) { lazy.mesh.visible = L.mesh.on; lazy.mesh.material.opacity = L.mesh.opacity; lazy.mesh.material.depthWrite = L.mesh.opacity > 0.99; }
+  if (L.points.on || L.segcolor.on) await ensurePoints();
+  if (lazy.points) { lazy.points.visible = L.points.on || L.segcolor.on; colorPointsBySegment(L.segcolor.on); }
+  for (const id of ["objects", "segments", "labels", "measured"]) layersRoot[id].visible = L[id].on;
+  showEdit(tintEdit, L.tint.on);
+  if (robot) { base.visible = L.robot.on; base.traverse((m) => { if (m.material) { m.material.transparent = L.robot.opacity < 1; m.material.opacity = L.robot.opacity; } }); }
+  grid.visible = L.grid.on; axes.visible = L.axes.on;
+}
+applyLayers();
+
+// ---------- objects list + inspector -------------------------------------------------------------------------
+let selected = null;
+function renderList() {
+  const q = $("objSearch").value.trim().toLowerCase();
+  $("objList").replaceChildren(...objs.filter((o) => o.cls !== "robot" && (!q || o.label.toLowerCase().includes(q) || String(o.id) === q))
+    .sort((a, b) => (a.cls === "other_segment") - (b.cls === "other_segment") || b.volume - a.volume)
+    .map((o) => {
+      const r = document.createElement("div"); r.className = "obj" + (o === selected ? " sel" : ""); r.tabIndex = 0;
+      r.innerHTML = `<i style="background:${hex(o.color)}"></i><span>${o.label.replaceAll("_", " ")}</span><span>${o.size.map((v) => fmt(v, 1)).join("×")}</span>`;
+      const go = () => { select(o); frameObject(o); };
+      r.addEventListener("click", go); r.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+      return r;
+    }));
+}
+$("objSearch").addEventListener("input", renderList);
+renderList();
+
+function select(o) {
+  if (selected) { selected.fill.visible = false; selected.edges.material.color.setHex(selected.color); }
+  selected = o; selectEdit.clear();
+  if (!o) { showEdit(selectEdit, false); $("inspector").innerHTML = '<span class="muted">Nothing selected.</span>'; renderList(); return; }
+  o.fill.visible = true; o.edges.material.color.setHex(0xffffff);
+  selectEdit.add(boxSdf(o, new THREE.Color(1.25, 1.25, 1.35))); showEdit(selectEdit, true);
+  if (o.cls === "other_segment" && !L.segments.on) toggleLayer("segments");
+  const area = (o.size[0] * o.size[1]).toFixed(2);
+  const rel = (measurements?.distances || []).filter((d) => d.object_a === o.label || d.object_b === o.label);
+  $("inspector").innerHTML = `<div style="display:flex;gap:8px;align-items:center"><i style="width:12px;height:12px;border-radius:3px;background:${hex(o.color)}"></i>
+    <b style="font-size:13px">${o.label.replaceAll("_", " ")}</b><span class="muted">#${o.id}</span></div>
+    <dl><dt>Class</dt><dd>${o.cls.replaceAll("_", " ")} · ${o.zone?.replaceAll("_", " ") ?? ""}</dd>
+    <dt>Centre</dt><dd>${o.center.map((v) => fmt(v)).join(", ")} m</dd>
+    <dt>Size</dt><dd>${o.size.map((v) => fmt(v)).join(" × ")} m</dd>
+    <dt>Footprint</dt><dd>${area} m² · yaw ${fmt(o.yaw_deg, 1)}°</dd>
+    <dt>Points</dt><dd>${o.points ?? "–"}</dd>
+    ${o.identification ? `<dt>Source</dt><dd>${o.identification}</dd>` : ""}
+    ${o.note ? `<dt>Note</dt><dd>${o.note}</dd>` : ""}</dl>
+    ${rel.length ? `<div class="muted" style="margin-top:4px">Delivered distances (PROVISIONAL)</div>` + rel.map((d) =>
+      `<div class="meas"><span>${(d.object_a === o.label ? d.object_b : d.object_a).replaceAll("_", " ")}</span><b>${fmt(d.min_distance_m)} m</b></div>`).join("") : ""}`;
+  renderList();
+}
+
+// ---------- camera moves -----------------------------------------------------------------------------------
+let tween = null;
+function flyTo(pos, target, ms = 450) {
+  tween = { p0: camera.position.clone(), t0: controls.target.clone(), p1: pos.clone(), t1: target.clone(), start: performance.now(), ms };
+}
+function stepTween(now) {
+  if (!tween) return;
+  const k = Math.min(1, (now - tween.start) / tween.ms), e = k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
+  const o0 = tween.p0.clone().sub(tween.t0), o1 = tween.p1.clone().sub(tween.t1);
+  const q = new THREE.Quaternion().setFromUnitVectors(o0.clone().normalize(), o1.clone().normalize());
+  const dir = o0.clone().normalize().applyQuaternion(new THREE.Quaternion().slerp(q, e));
+  controls.target.lerpVectors(tween.t0, tween.t1, e);
+  camera.position.copy(controls.target).addScaledVector(dir, THREE.MathUtils.lerp(o0.length(), o1.length(), e));
+  if (camera === ortho) ortho.userData.dist = THREE.MathUtils.lerp(o0.length(), o1.length(), e);
+  if (k === 1) tween = null;
+}
+// view directions in ROS axes (where the camera sits relative to the target)
+const VIEWS = { front: [0, -1, 0], back: [0, 1, 0], right: [1, 0, 0], left: [-1, 0, 0], top: [0, 0, 1], bottom: [0, 0, -1], iso: [1, -1, 0.8] };
+function snapView(rosDir, dist) {
+  const d = new THREE.Vector3(...rosDir).normalize();
+  if (Math.abs(d.z) > 0.999) d.y -= 0.002 * Math.sign(d.z || 1);  // keep OrbitControls off its pole
+  const three = d.applyQuaternion(world.quaternion).normalize();
+  dist = dist ?? camera.position.distanceTo(controls.target);
+  flyTo(controls.target.clone().addScaledVector(three, dist), controls.target);
+}
+const robotCenter = () => base.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.8, 0));
+function home(ms = 450) {
+  const b = sceneJson.bounds, c = toThree((b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2, 0.6);
+  const span = Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1]);
+  flyTo(c.clone().addScaledVector(new THREE.Vector3(...VIEWS.iso).normalize().applyQuaternion(world.quaternion), span * 0.9), c, ms);
+}
+function frameObject(o) {
+  const c = toThree(...o.center), r = Math.max(...o.size) * 1.4 + 1;
+  const dir = camera.position.clone().sub(controls.target).normalize();
+  flyTo(c.clone().addScaledVector(dir, r), c);
+}
+function frameRobot() { const c = robotCenter(); flyTo(c.clone().add(new THREE.Vector3(2.2, 1.8, 2.2)), c); }
+// start: the whole room from the iso corner (the robot may be elsewhere once live ROS poses arrive)
+controls.target.set(0, 0.6, 0); camera.position.set(4, 4, 4); home(1);
+
+function setProjection(p) {
+  if ((p === "ortho") === (camera === ortho)) return;
+  const pos = camera.position.clone(), target = controls.target.clone();
+  if (p === "ortho") { ortho.userData.dist = pos.distanceTo(target); camera = ortho; setOrthoFrustum(); ortho.zoom = 1; }
+  else { camera = persp; }
+  camera.position.copy(pos); camera.up.set(0, 1, 0); camera.lookAt(target); camera.updateProjectionMatrix();
+  controls.object = camera; controls.update();
+  for (const b of $("projSeg").children) b.classList.toggle("on", b.dataset.p === p);
+  $("projBtn").textContent = p === "ortho" ? "ORTHO" : "PERSP";
+}
+$("projSeg").addEventListener("click", (e) => e.target.dataset.p && setProjection(e.target.dataset.p));
+$("projBtn").addEventListener("click", () => setProjection(camera === ortho ? "persp" : "ortho"));
+$("isoBtn").addEventListener("click", () => snapView(VIEWS.iso));
+
+// ---------- view cube --------------------------------------------------------------------------------------
+const cubeR = new THREE.WebGLRenderer({ canvas: $("cubeCanvas"), alpha: true, antialias: true });
+cubeR.setPixelRatio(1); cubeR.setSize(240, 240, false);
+const cubeScene = new THREE.Scene(), cubeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+const faceTex = (text) => {
+  const c = document.createElement("canvas"); c.width = c.height = 256; const g = c.getContext("2d");
+  const grd = g.createLinearGradient(0, 0, 256, 256); grd.addColorStop(0, "#3a3f48"); grd.addColorStop(1, "#2a2e35");
+  g.fillStyle = grd; g.fillRect(0, 0, 256, 256); g.strokeStyle = "#6b7280"; g.lineWidth = 8; g.strokeRect(4, 4, 248, 248);
+  g.fillStyle = "#e6e8eb"; g.font = "bold 50px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, 128, 132);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+};
+// three.js axes: +x = ROS +X (right), +y = ROS +Z (top), +z = ROS -Y (front)
+const cube = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1),
+  ["RIGHT", "LEFT", "TOP", "BOTTOM", "FRONT", "BACK"].map((t) => new THREE.MeshBasicMaterial({ map: faceTex(t) })));
+cubeScene.add(cube);
+const hover = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0x4f9cf9, transparent: true, opacity: 0.55, depthTest: false }));
+hover.visible = false; cubeScene.add(hover);
+const cubeAxes = new THREE.AxesHelper(0.9); cubeAxes.position.set(-0.5, -0.5, 0.5); cubeAxes.rotation.x = -Math.PI / 2; cubeScene.add(cubeAxes);
+const cubeRay = new THREE.Raycaster();
+function cubeHit(e) {
+  const r = $("cubeCanvas").getBoundingClientRect();
+  cubeRay.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), cubeCam);
+  const hit = cubeRay.intersectObject(cube)[0]; if (!hit) return null;
+  const p = hit.point, snap = (v) => (v > 0.3 ? 1 : v < -0.3 ? -1 : 0), s = new THREE.Vector3(snap(p.x), snap(p.y), snap(p.z));
+  return s.lengthSq() ? s : null;
+}
+const NAMES = { x: ["LEFT", "", "RIGHT"], y: ["BOTTOM", "", "TOP"], z: ["BACK", "", "FRONT"] };
+$("cubeCanvas").addEventListener("pointermove", (e) => {
+  const s = cubeHit(e); hover.visible = !!s; if (!s) { $("cubeTip").textContent = ""; return; }
+  hover.scale.set(s.x ? 0.08 : 0.78, s.y ? 0.08 : 0.78, s.z ? 0.08 : 0.78);
+  hover.position.set(s.x * 0.5, s.y * 0.5, s.z * 0.5);
+  $("cubeTip").textContent = [NAMES.y[s.y + 1], NAMES.z[s.z + 1], NAMES.x[s.x + 1]].filter(Boolean).join(" ");
+});
+$("cubeCanvas").addEventListener("pointerleave", () => { hover.visible = false; $("cubeTip").textContent = ""; });
+$("cubeCanvas").addEventListener("click", (e) => {
+  const s = cubeHit(e); if (!s) return;
+  if (tool === "fly") setTool("orbit");
+  const ros = new THREE.Vector3(s.x, -s.z, s.y);  // three.js cube axes -> ROS
+  snapView([ros.x, ros.y, ros.z]);
+});
+function renderCube() {
+  const dir = camera.position.clone().sub(tool === "fly" ? camera.position.clone().add(camera.getWorldDirection(new THREE.Vector3())) : controls.target).normalize();
+  cubeCam.position.copy(dir).multiplyScalar(3); cubeCam.up.copy(camera.up); cubeCam.lookAt(0, 0, 0);
+  cubeR.render(cubeScene, cubeCam);
+}
+
+// ---------- tools ------------------------------------------------------------------------------------------
+let tool = "orbit";
+const HINTS = {
+  orbit: "Orbit: drag to rotate, right-drag to pan, wheel to zoom, double-click to set the pivot",
+  fly: "Fly: drag to look around, W A S D to move, Q / E down / up, Shift faster",
+  inspect: "Inspect: click an object box (smallest box under the cursor wins); Esc clears",
+  measure: "Measure: click two points on the splat or mesh; Esc cancels",
+  section: "Section: drag the height slider in the panel; everything above it is cut away",
+};
+const fly = { yaw: 0, pitch: 0, keys: new Set() };
+function setTool(t) {
+  if (t === tool && t !== "section") return;
+  if (tool === "fly") { // leave fly: orbit around a point in front of the camera
+    const f = camera.getWorldDirection(new THREE.Vector3());
+    controls.target.copy(camera.position).addScaledVector(f, 2.5); controls.enabled = true; document.body.classList.remove("flying");
+  }
+  if (t === "fly") {
+    if (tween) { camera.position.copy(tween.p1); controls.target.copy(tween.t1); camera.lookAt(tween.t1); tween = null; }  // finish any view animation first
+    setProjection("persp");
+    const d = camera.getWorldDirection(new THREE.Vector3());
+    fly.yaw = Math.atan2(-d.x, -d.z); fly.pitch = Math.asin(THREE.MathUtils.clamp(d.y, -1, 1));
+    controls.enabled = false; document.body.classList.add("flying");
+  }
+  if (t === "section") { $("secOn").checked = true; updateSection(); document.querySelectorAll("details")[4].open = true; }
+  if (t !== "measure") cancelMeasure();
+  tool = t;
+  document.querySelectorAll(".tool[data-tool]").forEach((b) => b.classList.toggle("on", b.dataset.tool === t));
+  $("toolHint").textContent = HINTS[t];
+  renderer.domElement.style.cursor = t === "inspect" || t === "measure" ? "crosshair" : "";
+}
+document.querySelectorAll(".tool[data-tool]").forEach((b) => b.addEventListener("click", () => setTool(b.dataset.tool)));
+const ACTS = { home, fit: frameRobot, shot: screenshot };
+document.querySelectorAll(".tool[data-act]").forEach((b) => b.addEventListener("click", () => ACTS[b.dataset.act]()));
+
+// picking
+const ray = new THREE.Raycaster();
+const ndc = (e) => { const r = renderer.domElement.getBoundingClientRect(); return new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1); };
+function pickSurface(e) {
+  ray.setFromCamera(ndc(e), camera);
+  const targets = [];
+  if (splat?.visible && splat.isInitialized) targets.push(splat);
+  if (lazy.mesh?.visible) targets.push(lazy.mesh);
+  const cut = $("secOn").checked ? +$("secH").value : Infinity;
+  const hit = ray.intersectObjects(targets, false).find((h) => toRos(h.point).z <= cut);
+  if (hit) return hit.point;
+  const p = new THREE.Vector3(); return ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), p) ? p : null;  // floor
+}
+function pickObject(e) {
+  ray.setFromCamera(ndc(e), camera);
+  const live = pickBoxes.filter((m) => m.parent.visible);
+  const hits = ray.intersectObjects(live, false).map((h) => h.object.userData.obj);
+  return hits.sort((a, b) => a.volume - b.volume)[0] || null;
+}
+
+// measure
+const measures = []; let pending = null;
+const dotMat = new THREE.MeshBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true });
+const dot = (p) => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.025, 12, 8), dotMat); m.position.copy(p); m.renderOrder = 10; return m; };
+function addMeasurePoint(pThree) {
+  const p = toRos(pThree);
+  if (!pending) { pending = { a: p, dot: dot(p) }; layersRoot.measure.add(pending.dot); return; }
+  const a = pending.a, b = p, d = a.distanceTo(b);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([a, b]), new THREE.LineBasicMaterial({ color: 0xffd23f, depthTest: false, transparent: true }));
+  line.renderOrder = 10;
+  const el = document.createElement("div"); el.className = "label measure"; el.textContent = `${fmt(d)} m`;
+  const lab = new CSS2DObject(el); lab.position.copy(a).add(b).multiplyScalar(0.5);
+  const grp = new THREE.Group(); grp.add(pending.dot, dot(b), line, lab); layersRoot.measure.add(grp);
+  measures.push({ a, b, d, h: Math.hypot(b.x - a.x, b.y - a.y), v: Math.abs(b.z - a.z), grp }); pending = null; renderMeasures();
+}
+function cancelMeasure() { if (pending) { layersRoot.measure.remove(pending.dot); pending = null; } }
+function renderMeasures() {
+  $("measCount").textContent = measures.length ? `(${measures.length})` : "";
+  if (!measures.length) { $("measList").innerHTML = "Pick the Measure tool and click two points."; return; }
+  $("measList").className = "";
+  $("measList").replaceChildren(...measures.map((m, i) => {
+    const r = document.createElement("div"); r.className = "meas";
+    r.innerHTML = `<span><b>${fmt(m.d)} m</b> <span class="muted">horiz ${fmt(m.h)} · vert ${fmt(m.v)}</span></span><button class="x" aria-label="Delete measurement">✕</button>`;
+    r.querySelector("button").addEventListener("click", () => { layersRoot.measure.remove(m.grp); measures.splice(i, 1); renderMeasures(); });
+    return r;
+  }));
+  document.querySelectorAll("details")[3].open = true;
+}
+$("measClear").addEventListener("click", () => { measures.splice(0).forEach((m) => layersRoot.measure.remove(m.grp)); cancelMeasure(); renderMeasures(); });
+
+// pointer: click (not drag) runs the active tool; drag looks around in fly mode
+let down = null;
+renderer.domElement.addEventListener("pointerdown", (e) => { down = { x: e.clientX, y: e.clientY, b: e.button }; if (tool === "fly") renderer.domElement.setPointerCapture(e.pointerId); });
+renderer.domElement.addEventListener("pointermove", (e) => {
+  if (tool === "fly" && down && down.b === 0) {
+    fly.yaw -= e.movementX * 0.0035; fly.pitch = THREE.MathUtils.clamp(fly.pitch - e.movementY * 0.0035, -1.5, 1.5);
+  }
+});
+renderer.domElement.addEventListener("pointerup", (e) => {
+  const click = down && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5 && down.b === 0; down = null;
+  if (!click) return;
+  if (tool === "inspect") { const o = pickObject(e); select(o); }
+  if (tool === "measure") { const p = pickSurface(e); if (p) { addMeasurePoint(p); showPick(p); } }
+});
+renderer.domElement.addEventListener("dblclick", (e) => {
+  if (tool === "fly") return;
+  const p = pickSurface(e); if (!p) return;
+  showPick(p); flyTo(camera.position.clone().add(p.clone().sub(controls.target)), p, 350);
+});
+function showPick(p) { const r = toRos(p); $("pickTxt").textContent = `x ${fmt(r.x)}  y ${fmt(r.y)}  z ${fmt(r.z)} m`; }
+
+// section
+function updateSection() {
+  const on = $("secOn").checked, h = +$("secH").value;
+  $("secHo").textContent = `${fmt(h)} m`;
+  showEdit(sectionEdit, on); sectionSdf.position.set(0, 0, h);
+  renderer.clippingPlanes = on ? [new THREE.Plane(new THREE.Vector3(0, -1, 0), h)] : [];
+}
+$("secOn").addEventListener("change", updateSection);
+$("secH").addEventListener("input", () => { $("secOn").checked = true; updateSection(); });
+document.querySelectorAll(".seg [data-h]").forEach((b) => b.addEventListener("click", () => {
+  $("secH").value = b.dataset.h; $("secOn").checked = true; updateSection();
+  if (b.dataset.h === "1.2") { setProjection("ortho"); snapView(VIEWS.top); }
+}));
+updateSection();
+
+// view settings
+$("fov").addEventListener("input", () => { persp.fov = +$("fov").value; persp.updateProjectionMatrix(); $("fovo").textContent = `${$("fov").value}°`; });
+$("speed").addEventListener("input", () => { $("speedo").textContent = `${$("speed").value} m/s`; });
+$("bg").addEventListener("input", () => { scene.background.set($("bg").value); });
+
+// adjustments (CSS filter on the canvas; screenshots bake the same filter in)
+const ADJ = [["brightness", "Brightness", 0.3, 2, 1, (v) => `${Math.round(v * 100)}%`], ["contrast", "Contrast", 0.3, 2, 1, (v) => `${Math.round(v * 100)}%`],
+             ["saturate", "Saturation", 0, 2.5, 1, (v) => `${Math.round(v * 100)}%`], ["hue", "Hue", -180, 180, 0, (v) => `${Math.round(v)}°`],
+             ["blur", "Soften", 0, 3, 0, (v) => `${fmt(v, 1)}px`]];
+const adj = {};
+for (const [id, label, min, max, def, show] of ADJ) {
+  adj[id] = def;
+  const r = document.createElement("div"); r.className = "slider";
+  r.innerHTML = `<span>${label}</span><input type="range" min="${min}" max="${max}" step="0.01" value="${def}" aria-label="${label}"><output>${show(def)}</output>`;
+  const [, input, out] = r.children;
+  input.addEventListener("input", () => { adj[id] = +input.value; out.textContent = show(adj[id]); applyAdjust(); });
+  r.reset = () => { input.value = def; adj[id] = def; out.textContent = show(def); };
+  $("adjust").append(r);
+}
+const resetBtn = document.createElement("button"); resetBtn.textContent = "Reset adjustments";
+resetBtn.addEventListener("click", () => { [...$("adjust").children].forEach((r) => r.reset?.()); applyAdjust(); });
+$("adjust").append(resetBtn);
+const filterCss = () => `brightness(${adj.brightness}) contrast(${adj.contrast}) saturate(${adj.saturate}) hue-rotate(${adj.hue}deg) blur(${adj.blur}px)`;
+function applyAdjust() { renderer.domElement.style.filter = filterCss(); }
+
+// screenshot
+function screenshot() {
+  renderer.render(scene, camera);
+  const src = renderer.domElement, c = document.createElement("canvas"); c.width = src.width; c.height = src.height;
+  const g = c.getContext("2d"); g.filter = filterCss(); g.drawImage(src, 0, 0);
+  const a = document.createElement("a"); a.download = `or_twin_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.png`;
+  a.href = c.toDataURL("image/png"); a.click();
+}
+$("shotBtn").addEventListener("click", screenshot);
+
+// open / drop a splat file
+async function openFile(file) {
+  if (!file) return;
+  loadSplat({ fileBytes: await file.arrayBuffer(), fileName: file.name }, $("upAxis").value);
+  $("relName").textContent = `${file.name} (local file)`;
+}
+$("openBtn").addEventListener("click", () => $("fileIn").click());
+$("fileIn").addEventListener("change", () => openFile($("fileIn").files[0]));
+view.addEventListener("dragover", (e) => { e.preventDefault(); view.classList.add("dragging"); });
+view.addEventListener("dragleave", () => view.classList.remove("dragging"));
+view.addEventListener("drop", (e) => { e.preventDefault(); view.classList.remove("dragging"); openFile(e.dataTransfer.files[0]); });
+
+// panel + help
+$("panelBtn").addEventListener("click", () => { document.body.classList.toggle("nopanel"); });
+$("helpBtn").addEventListener("click", () => $("help").classList.add("on"));
+$("help").addEventListener("click", () => $("help").classList.remove("on"));
+
+// keyboard
+addEventListener("keydown", (e) => {
+  if (e.target.matches?.("input[type=text], select")) return;
+  const key = e.key.toLowerCase();
+  if (tool === "fly" && "wasdqe".includes(key) && key.length === 1) { fly.keys.add(key); return; }
+  if (e.key === "Shift") fly.keys.add("shift");
+  const map = { o: () => setTool("orbit"), f: () => setTool("fly"), i: () => setTool("inspect"), m: () => setTool("measure"), c: () => setTool("section"),
+    h: home, r: frameRobot, p: screenshot, b: () => toggleLayer("objects"), l: () => toggleLayer("labels"), g: () => toggleLayer("grid"), t: () => toggleLayer("tint"),
+    1: () => snapView(VIEWS.front), 2: () => snapView(VIEWS.back), 3: () => snapView(VIEWS.right), 4: () => snapView(VIEWS.left),
+    6: () => snapView(VIEWS.bottom), 0: () => snapView(VIEWS.iso), 5: () => setProjection(camera === ortho ? "persp" : "ortho"),
+    "?": () => $("help").classList.toggle("on"), escape: () => { cancelMeasure(); select(null); $("help").classList.remove("on"); } };
+  if (key === "tab") { e.preventDefault(); document.body.classList.toggle("nopanel"); return; }
+  if (key === "7") return snapView(VIEWS.top);
+  map[key]?.();
+});
+addEventListener("keyup", (e) => { fly.keys.delete(e.key.toLowerCase()); if (e.key === "Shift") fly.keys.delete("shift"); });
+// "5" toggles projection; top view is on 7 too (numpad habit) and on the cube
+
+// ---------- live ROS (optional) ------------------------------------------------------------------------------
+let ros = null, rosTimer = null;
+function connectRos() {
+  clearTimeout(rosTimer); ros?.close(); ros = null;
+  if (!$("rosOn").checked) { $("rosDot").classList.remove("on"); $("rosTxt").textContent = "ROS off"; return; }
+  const url = $("wsUrl").value;
+  ros = new ROSLIB.Ros({ url });
+  ros.on("connection", () => { $("rosDot").classList.add("on"); $("rosTxt").textContent = `ROS ${url}`; });
+  ros.on("close", () => { $("rosDot").classList.remove("on"); $("rosTxt").textContent = "ROS offline, retrying"; if ($("rosOn").checked) rosTimer = setTimeout(() => ros?.connect(url), 2000); });
+  ros.on("error", () => {});
+  const topic = (name, type) => new ROSLIB.Topic({ ros, name, messageType: type });
+  topic("/robot_pose", "geometry_msgs/PoseStamped").subscribe((m) => {
+    const q = m.pose.orientation; setPose(m.pose.position.x, m.pose.position.y, Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)));
+  });
+  topic("/joint_states", "sensor_msgs/JointState").subscribe((m) => { if (robot) m.name.forEach((n, i) => robot.setJointValue(n, m.position[i])); });
+  topic("/object_distances", "visualization_msgs/MarkerArray").subscribe((m) => {
+    const t = m.markers.filter((x) => x.type === 9).map((x) => x.text); if (t.length) $("rosInfo").textContent = `Live: ${t.join(" · ")}`;
+  });
+}
+$("rosOn").addEventListener("change", connectRos);
+$("wsUrl").addEventListener("change", connectRos);
+connectRos();
+
+// ---------- loop -------------------------------------------------------------------------------------------
+let last = performance.now(), frames = 0, fpsT = last;
+renderer.setAnimationLoop((now) => {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (tool === "fly") {
+    camera.quaternion.setFromEuler(new THREE.Euler(fly.pitch, fly.yaw, 0, "YXZ"));
+    const v = new THREE.Vector3(+fly.keys.has("d") - +fly.keys.has("a"), +fly.keys.has("e") - +fly.keys.has("q"), +fly.keys.has("s") - +fly.keys.has("w"));
+    if (v.lengthSq()) {
+      v.normalize().applyQuaternion(camera.quaternion);
+      camera.position.addScaledVector(v, +$("speed").value * dt * (fly.keys.has("shift") ? 3 : 1));
+    }
+  } else {
+    stepTween(now); controls.update();
+    if (camera === ortho && !tween) { const d = camera.position.distanceTo(controls.target); if (Math.abs(d - (ortho.userData.dist || d)) > 1e-3) ortho.userData.dist = d; }
+    if (camera === ortho) setOrthoFrustum();
+  }
+  renderer.render(scene, camera); labelRenderer.render(scene, camera); renderCube();
+  frames++; if (now - fpsT > 1000) { $("fpsTxt").textContent = `${frames} fps`; frames = 0; fpsT = now; }
+});
+window.studio = { THREE, scene, world, camera: () => camera, controls, splat: () => splat, tintEdit, sectionEdit, selectEdit, sectionSdf, objs, setTool, snapView, select };
+</script>
+</body>
+</html>
